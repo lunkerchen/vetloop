@@ -25,8 +25,23 @@
     box.hidden = !message;
   }
 
+  const orderForm = $('#order form');
+  const orderValues = () => orderForm && new URLSearchParams(new FormData(orderForm)).toString();
+  const originalOrder = orderValues();
+  const orderEdited = () => orderValues() !== originalOrder;
+  const editedReplies = () => [...document.querySelectorAll('#queue-page textarea')].filter(t => t.value !== t.defaultValue);
+  const hasEdits = () => orderEdited() || editedReplies().length > 0;
+  let leaving = false;
+  addEventListener('beforeunload', e => {
+    if (!leaving && hasEdits()) {
+      e.preventDefault();
+      e.returnValue = true;
+    }
+  });
+
   // 目標是同一頁（例如只差 #plan）時瀏覽器不會重新載入，要自己 reload
   function go(next) {
+    leaving = true;
     const url = new URL(next, location.href);
     if (url.pathname === location.pathname) {
       history.replaceState(null, '', url.pathname + url.search + url.hash);
@@ -47,23 +62,45 @@
     const form = e.target.closest('form[data-async]');
     if (!form) return;
     e.preventDefault();
+    if (pill.disabled || form.inert) return;
+    if (form !== orderForm && orderEdited() &&
+        !confirm('醫囑還有未儲存的修改。繼續會放棄修改並依原計畫操作，確定繼續？')) return;
     if (form.dataset.confirm && !confirm(form.dataset.confirm)) return;
     const button = $('button[type=submit]', form);
     const label = button.textContent;
     formError(form, '');
+    pill.disabled = true;
+    form.inert = true;
+    if (orderForm) orderForm.inert = true;
     button.disabled = true;
     button.textContent = form.dataset.busy || '處理中…';
     try {
       const data = await request(form.action, { method: 'POST', body: new FormData(form) }, POST_TIMEOUT_MS);
-      go(data.next || location.href);
+      if (!data.ok || !data.next) throw new Error('沒有收到送出結果，請先確認狀態。');
+      if (queuePage && queuePage.querySelectorAll('.draft').length > 1) {
+        form.closest('.draft').remove();
+        const drafts = queuePage.querySelectorAll('.draft');
+        queuePage.dataset.count = drafts.length;
+        queuePage.dataset.lastId = drafts[drafts.length - 1].id.slice('draft-'.length);
+        setPending(drafts.length);
+        pill.disabled = false;
+      } else {
+        go(data.next);
+      }
     } catch (err) {
       formError(form, err.name === 'TimeoutError' ? '等待逾時，請重新整理頁面確認結果' : err.message);
+      pill.disabled = false;
+      form.inert = false;
+      if (orderForm) orderForm.inert = false;
       button.disabled = false;
       button.textContent = label;
     }
   });
   // 從上一頁回來時，別讓按鈕卡在「處理中」
-  addEventListener('pageshow', (e) => { if (e.persisted) location.reload(); });
+  addEventListener('pageshow', (e) => {
+    leaving = false;
+    if (e.persisted && !hasEdits()) location.reload();
+  });
 
   // ---- 醫囑表單 ----
   const meds = $('#meds');
@@ -96,7 +133,7 @@
         for (let i = ev.resultIndex; i < ev.results.length; i++) {
           if (ev.results[i].isFinal) said += ev.results[i][0].transcript;
         }
-        if (said.trim()) note.value = (note.value ? note.value.trimEnd() + ' ' : '') + said.trim();
+        if (said.trim() && !note.form.inert) note.value = (note.value ? note.value.trimEnd() + ' ' : '') + said.trim();
       };
       rec.onerror = (ev) => formError(note.form, `語音輸入失敗（${ev.error}），請改用鍵盤輸入`);
       rec.onend = () => { rec = null; mic.classList.remove('on'); };
@@ -106,7 +143,34 @@
 
   // ---- 新動態提示 ----
   const pill = $('#update-pill');
-  pill.addEventListener('click', () => location.reload());
+  pill.addEventListener('click', async () => {
+    if (orderEdited() && !confirm('更新頁面會放棄未儲存的醫囑。要繼續嗎？')) return;
+    if (!queuePage || !editedReplies().length) return go(location.href);
+    // 只在本頁保留人工輸入。醫囑更新後草稿會換 id，不能把舊回覆套到新的醫囑。
+    pill.disabled = true;
+    try {
+      const res = await fetch(location.href, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error();
+      const next = new DOMParser().parseFromString(await res.text(), 'text/html').getElementById('queue-page');
+      if (!next) throw new Error();
+      let stale = false;
+      for (const editor of editedReplies()) {
+        const replacement = $('#' + editor.closest('.draft').id + ' textarea', next);
+        if (replacement) replacement.value = editor.value;
+        else stale = true;
+      }
+      if (stale && !confirm('有已送出或作廢的草稿。確定會捨棄這些草稿的修改，取消可先複製文字。')) return;
+      queuePage.replaceChildren(...next.childNodes);
+      queuePage.dataset.count = next.dataset.count;
+      queuePage.dataset.lastId = next.dataset.lastId;
+      setPending(Number(next.dataset.count));
+      pill.hidden = true;
+    } catch {
+      alert('待審佇列更新失敗，已保留輸入內容，請再試一次。');
+    } finally {
+      pill.disabled = false;
+    }
+  });
 
   const navBadge = $('[data-pending]');
   const setPending = (n) => {

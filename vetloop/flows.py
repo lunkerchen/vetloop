@@ -175,6 +175,10 @@ def _handoff(conn, case_id, text, flag="AI 無法自行回覆，請人員撰寫"
     return _draft(conn, case_id, "handoff", f"需要人員回覆。飼主說：{text or '（傳了一張照片）'}", "", [flag])
 
 
+def _link_source(conn, draft_id, message_id):
+    conn.execute("INSERT INTO draft_sources(draft_id, message_id) VALUES(?, ?)", (draft_id, message_id))
+
+
 # ---- 問診欄位 ----
 
 def _fields(case) -> dict:
@@ -251,7 +255,8 @@ def owner_message(conn, case_id, text, image_path=None):
     if not text and not image_path:
         raise ValueError("訊息不可空白")
     with conn:
-        _begin(conn)
+        if not conn.in_transaction:  # 網頁傳送識別碼和訊息必須在同一筆交易寫入
+            _begin(conn)
         case = _case(conn, case_id)
         if image_path and case["photo_desc"] and _latest_photo(conn, case_id):
             # 等新圖描述時也可能收到確認，不能把上一張的描述配到新圖。
@@ -266,6 +271,11 @@ def owner_message(conn, case_id, text, image_path=None):
                          (case_id, f"{case['pet_name']}（{case['owner_name']}）：{text}", db.iso(_now())))
             return
 
+        # 等 AI 前先留下回報來源。處理中的 handoff 不開放核可，中斷後重啟才交給人員。
+        work_id = None
+        if image_path or case["status"] in ("intake", "awaiting_confirm", "in_care"):
+            work_id = _draft(conn, case_id, "handoff", "訊息整理中斷", None, ["請查看飼主原話與照片後回覆"])
+            _link_source(conn, work_id, message_id)
         if image_path:
             result = _ask(conn, case, PHOTO_SYSTEM, "請描述這張照片。", PHOTO_SCHEMA, image_path=image_path)
             desc = (result or {}).get("description")
@@ -285,8 +295,13 @@ def owner_message(conn, case_id, text, image_path=None):
         else:  # submitted / ordered：醫師還在處理，轉給人員
             _say(conn, case_id, "system", "收到，已轉給醫院。")
             draft_id = _handoff(conn, case_id, text)
+        if work_id is not None:
+            removed = conn.execute("DELETE FROM drafts WHERE id = ? AND body IS NULL", (work_id,)).rowcount
+            if not removed:  # 另一個服務已把這筆中斷工作交給人員
+                conn.rollback()
+                return
         if draft_id is not None:
-            conn.execute("INSERT INTO draft_sources(draft_id, message_id) VALUES(?, ?)", (draft_id, message_id))
+            _link_source(conn, draft_id, message_id)
 
 
 def _intake(conn, case, text):
@@ -373,7 +388,7 @@ def _in_care(conn, case, text):
 
 # ---- 飼主按鈕 ----
 
-def owner_action(conn, case_id, action, reminder_id=None):
+def owner_action(conn, case_id, action, reminder_id=None, *, prompt_id=None):
     with conn:
         _begin(conn)  # 檢查與回報要在同一筆交易，兩個視窗同時按「已餵」也只記一次
         case = _case(conn, case_id)
@@ -381,6 +396,14 @@ def owner_action(conn, case_id, action, reminder_id=None):
             raise ValueError(f"未知的操作：{action}")
         if reminder_id is not None and (type(reminder_id) is not int or not 0 < reminder_id < 2**63):
             raise ValueError("reminder_id 必須是有效的正整數")
+        if action in ("confirm", "edit") and prompt_id is not None:
+            if conn.execute("SELECT 1 FROM drafts WHERE case_id = ? AND kind = 'handoff' AND body IS NULL"
+                            " AND status = 'pending'", (case_id,)).fetchone():
+                raise ValueError("正在整理新收到的訊息，請稍後確認最新內容。")
+            latest = conn.execute("SELECT MAX(id) FROM messages WHERE case_id = ? AND sender = 'ai' AND actions = ?",
+                                  (case_id, _j(CONFIRM_ACTIONS))).fetchone()[0]
+            if type(prompt_id) is not int or prompt_id != latest:
+                raise ValueError("問診整理已更新，請確認最新一則內容。")
         if action == "confirm":
             return _confirm(conn, case)
         if action == "edit":
@@ -418,23 +441,25 @@ def _confirm(conn, case):
     photo = _latest_photo(conn, case_id)
     photo_desc = photo_description(photo, case["photo_desc"])
     owner_messages = _owner_texts(conn, case_id)
+    # 確認、原始欄位、照片和回條一起保存。即使服務中斷，院方仍能直接看這份資料。
+    get = lambda k: fields.get(k, "未提供")
+    fallback = (f"開始時間：{get('onset')}；狀況：{get('chief')}；次數：{get('frequency')}。"
+                f"食慾：{get('appetite')}；精神：{get('energy')}。")
+    summary = {"timeline": fallback, "owner_quotes": [], "confirm_id": confirm_id, "open_questions": [],
+               "fields": fields, "photo": photo["image"] if photo else None, "photo_desc": photo_desc}
+    conn.execute("UPDATE cases SET summary = ? WHERE id = ?", (_j({**summary, "provisional": True}), case_id))
+    _say(conn, case_id, "system",
+         f"已送到{case['clinic_name']}，醫師看診時會參考這份資料。狀況變嚴重請直接來電：{case['clinic_phone']}。")
     result = _ask(conn, case, SUMMARY_SYSTEM, _j({
         "pet": f"{case['pet_name']}（{case['species']}）", "labels": FIELD_LABELS, "fields": fields,
         "photo": photo_desc, "owner_messages": owner_messages}), SUMMARY_SCHEMA) or {}
     timeline = result.get("timeline")
-    if not _passes(timeline):  # 沒過護欄或 LLM 失敗：用欄位組固定句
-        get = lambda k: fields.get(k, "未提供")
-        # 直接列出欄位，避免另外改寫。
-        timeline = (f"開始時間：{get('onset')}；狀況：{get('chief')}；次數：{get('frequency')}。"
-                    f"食慾：{get('appetite')}；精神：{get('energy')}。")
+    if _passes(timeline):
+        summary["timeline"] = timeline.strip()
     quotes = [q for q in _clean_list(result.get("owner_quotes")) if any(q in text for text in owner_messages)]
-    summary = {"timeline": timeline.strip(), "owner_quotes": quotes[:3], "confirm_id": confirm_id,
-               "open_questions": _clean_list(result.get("open_questions"))[:3],
-               "fields": fields, "photo": photo["image"] if photo else None, "photo_desc": photo_desc}
+    summary["owner_quotes"] = quotes[:3]
+    summary["open_questions"] = _clean_list(result.get("open_questions"))[:3]
     conn.execute("UPDATE cases SET summary = ? WHERE id = ?", (_j(summary), case_id))
-    _say(conn, case_id, "system",
-         f"已送到{case['clinic_name']}，醫師看診時會參考這份資料。狀況變嚴重請直接來電：{case['clinic_phone']}。")
-    conn.commit()
 
 
 # ---- 醫囑與照護計畫 ----
@@ -504,25 +529,50 @@ def _other_steps(order) -> list[str]:
     return steps
 
 
-def save_order(conn, case_id, order) -> int:
+def latest_plan(conn, case_id):
+    return conn.execute("SELECT * FROM drafts WHERE case_id = ? AND kind = 'plan' ORDER BY id DESC LIMIT 1",
+                        (case_id,)).fetchone()
+
+
+def order_version(case, plan_id):
+    # 新訊息不影響表單。重設、重存和核可都必須讓舊表單失效。
+    return f"{case['gen']}|{case['status']}|{plan_id or 0}|{int(bool(case['revision_json']))}"
+
+
+def save_order(conn, case_id, order, *, expected_version=None) -> int:
     """存醫囑、產生計畫草稿（pending，不送給飼主）。回傳草稿 id；醫囑不合法丟 ValueError。
 
     照護中（in_care）也能改：新版先放在 revision_json，現行醫囑、提醒、飼主看到的訊息都不動，
     核可新計畫時才換上去（見 approve_draft）。
     """
-    case = _case(conn, case_id)
     order = _validate_order(order)
     order_text = _j(order)
-    changed = conn.execute(
-        "UPDATE cases SET order_json = ?, status = 'ordered' WHERE id = ? AND status IN ('submitted', 'ordered')",
-        (order_text, case_id)).rowcount
-    if changed != 1:
-        changed = conn.execute("UPDATE cases SET revision_json = ? WHERE id = ? AND status = 'in_care'",
-                               (order_text, case_id)).rowcount
-    if changed != 1:
-        conn.rollback()
-        raise ValueError("案例還沒送到醫院，或狀態剛改變，請重新整理後再試")
-    conn.execute("DELETE FROM drafts WHERE case_id = ? AND kind = 'plan' AND status = 'pending'", (case_id,))
+    with conn:
+        _begin(conn)
+        case = _case(conn, case_id)
+        plan = latest_plan(conn, case_id)
+        if expected_version is not None and expected_version != order_version(case, plan and plan["id"]):
+            raise ValueError("醫囑已更新，這次修改未儲存。請先保留輸入內容，再重新整理並核對最新醫囑。")
+        revising = case["status"] == "in_care"
+        if revising:
+            conn.execute("UPDATE cases SET revision_json = ? WHERE id = ?", (order_text, case_id))
+        elif case["status"] in ("submitted", "ordered"):
+            conn.execute("UPDATE cases SET order_json = ?, status = 'ordered' WHERE id = ?", (order_text, case_id))
+        else:
+            raise ValueError("案例還沒送到醫院，或狀態剛改變，請重新整理後再試")
+        conn.execute("DELETE FROM drafts WHERE case_id = ? AND kind = 'plan' AND status = 'pending'", (case_id,))
+        # 同樣的醫囑也可能重送。每次先保留獨立 id，慢回來的請求只能完成自己的草稿。
+        title = "依新版醫囑整理的每日照護步驟" if revising else "依醫囑整理的每日照護步驟"
+        draft_id = _draft(conn, case_id, "plan", title, None, [], order_json=order_text)
+        body, flags = _plan_body(conn, case, order)
+        changed = conn.execute("UPDATE drafts SET body = ?, flags = ? WHERE id = ? AND status = 'pending'",
+                               (body, _j(flags), draft_id)).rowcount
+        if changed != 1:
+            raise ValueError("醫囑已經被更新，請以畫面上最新的版本為準")
+        return draft_id
+
+
+def _plan_body(conn, case, order):
     # 用藥行照醫囑原文（和提醒同一份資料），AI 只改寫用藥以外的項目
     others, flags = _other_steps(order), []
     if others:
@@ -537,23 +587,11 @@ def save_order(conn, case_id, order) -> int:
             flags.append("AI 改寫的部分提到用藥，已改用醫囑原文")
         else:
             steps = [s.strip() for s in steps]
-    else:  # 沒有要改寫的就不叫 AI；照樣先拿寫入鎖再檢查醫囑版本
-        _begin(conn)
+    else:
         steps = []
     body = "\n".join(f"・{s}" for s in _med_steps(order) + steps)
     flags += guardrail.check_plan(body, order)
-    # 等 AI 的時候醫囑可能又被重存了：只有醫囑還是這一版才建草稿，舊版的請求作廢
-    # （_ask 回來時已經拿著寫入鎖，檢查到寫入之間別人插不進來）
-    current = conn.execute("SELECT status, order_json, revision_json FROM cases WHERE id = ?", (case_id,)).fetchone()
-    revising = current["status"] == "in_care" and current["revision_json"] == order_text
-    if not (revising or (current["status"] == "ordered" and current["order_json"] == order_text)):
-        conn.rollback()
-        raise ValueError("醫囑已經被更新，請以畫面上最新的版本為準")
-    conn.execute("DELETE FROM drafts WHERE case_id = ? AND kind = 'plan' AND status = 'pending'", (case_id,))
-    draft_id = _draft(conn, case_id, "plan", "依新版醫囑整理的每日照護步驟" if revising else "依醫囑整理的每日照護步驟",
-                      body, flags, order_json=order_text)
-    conn.commit()
-    return draft_id
+    return body, flags
 
 
 def _reminder_times(times_per_day, days, now) -> list[datetime]:
@@ -596,6 +634,8 @@ def approve_draft(conn, draft_id, final_text, now=None):
         raise LookupError(f"找不到草稿 {draft_id}")
     if draft["status"] != "pending":
         raise ValueError("這份草稿已經送出")
+    if draft["body"] is None:
+        raise ValueError("這份草稿尚未完成，請稍後重新整理")
     final = (final_text or "").strip()
     if not final:
         raise ValueError("內容不可空白")
@@ -646,7 +686,8 @@ def approve_draft(conn, draft_id, final_text, now=None):
             # 待審的回覆是照舊醫囑寫的：刪掉、換成新 id 的 handoff 請人員照現行醫囑重寫。
             # 換新 id，舊頁面拿著舊 id 和舊文字也核可不了
             stale = conn.execute("SELECT id, summary, created_at FROM drafts WHERE case_id = ?"
-                                 " AND kind IN ('reply', 'handoff') AND status = 'pending'", (case_id,)).fetchall()
+                                 " AND kind IN ('reply', 'handoff') AND status = 'pending' AND body IS NOT NULL",
+                                 (case_id,)).fetchall()
             for row in stale:
                 new_id = _draft(conn, case_id, "handoff", row["summary"], "", [STALE_FLAG], created_at=row["created_at"])
                 conn.execute("UPDATE draft_sources SET draft_id = ? WHERE draft_id = ?", (new_id, row["id"]))
@@ -742,11 +783,15 @@ def tick(conn, now=None) -> int:
     return sent
 
 
-def fast_forward(conn, case_id) -> bool:
+def fast_forward(conn, case_id, *, expected_id=None) -> bool:
     """Demo 用：馬上送出該案例下一則還沒送的提醒。"""
     pending = conn.execute(
         "SELECT * FROM reminders WHERE case_id = ? AND sent_at IS NULL ORDER BY due_at, id",
         (case_id,)).fetchall()
-    sent = next((r for r in pending if _send_reminder(conn, r, _now())), None)  # 被搶先送掉的就換下一則
-    conn.commit()
-    return sent is not None
+    with conn:
+        if expected_id is not None:
+            # 舊按鈕不能把下一次提醒也提前送出。_send_reminder 會在寫入時再次確認還沒送過。
+            if not pending or str(pending[0]["id"]) != expected_id or not _send_reminder(conn, pending[0], _now()):
+                raise ValueError("提醒已更新，請重新整理後確認下一則提醒。")
+            return True
+        return any(_send_reminder(conn, r, _now()) for r in pending)

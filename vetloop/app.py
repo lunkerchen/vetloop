@@ -3,6 +3,7 @@
 只綁 127.0.0.1，沒有登入機制，僅供本機示範。
 sqlite3 連線不能跨執行緒：每個 request 用 flask.g 開一條、結束就關；提醒排程 thread 自己開連線。
 """
+import hashlib
 import json
 import logging
 import re
@@ -59,7 +60,7 @@ def clinic_status_label(status, revising) -> str:
 def pending_stats(conn):
     """醫囑更新時回覆草稿會換新 id，筆數可能不變。"""
     return conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM drafts"
-                        " WHERE status = 'pending' AND kind != 'plan'").fetchone()
+                        " WHERE status = 'pending' AND kind != 'plan' AND body IS NOT NULL").fetchone()
 
 
 def case_state(conn, case_id) -> dict:
@@ -83,7 +84,7 @@ def case_state(conn, case_id) -> dict:
     } for r in conn.execute("SELECT * FROM reminders WHERE case_id = ? ORDER BY due_at, id", (case_id,))]
     photos = [m["image"] for m in messages if m["image"]]
     return {
-        "case": {**{k: case[k] for k in ("id", "pet_name", "species", "owner_name", "clinic_name",
+        "case": {**{k: case[k] for k in ("id", "gen", "pet_name", "species", "owner_name", "clinic_name",
                                          "clinic_phone", "vet_name", "status")},
                  "status_label": STATUS_LABELS.get(case["status"], case["status"])},
         "fields": [{"key": k, "label": label, "value": RECORDED if fields.get(k) else None,
@@ -143,26 +144,28 @@ def alerts_state(conn) -> dict:
     return {"alerts": alerts, "unseen": sum(not a["seen"] for a in alerts)}
 
 
-def clinic_sig(case, message_id, plan_id):
-    return f"{case['gen']}|{case['status']}|{message_id or 0}|{plan_id or 0}|{int(bool(case['revision_json']))}"
+def clinic_sig(version, message_id, plan_ready, provisional):
+    return f"{version}|{message_id or 0}|{int(bool(plan_ready))}|{int(bool(provisional))}"
 
 
 def clinic_state(conn) -> dict:
     rows = conn.execute(
         "SELECT c.id, c.pet_name, c.status, c.gen, c.revision_json IS NOT NULL AS revision_json,"
         " m.id AS message_id, m.created_at AS last_at,"
-        " (SELECT MAX(id) FROM drafts WHERE case_id = c.id AND kind = 'plan') AS plan_id"
+        " p.id AS plan_id, p.body IS NOT NULL AS ready, json_extract(c.summary, '$.provisional') AS provisional"
         " FROM cases c LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE case_id = c.id)"
+        " LEFT JOIN drafts p ON p.id = (SELECT MAX(id) FROM drafts WHERE case_id = c.id AND kind = 'plan')"
         " ORDER BY c.id")
     cases = [{"id": c["id"], "pet_name": c["pet_name"], "status": c["status"],
               "status_label": clinic_status_label(c["status"], c["revision_json"]),
               "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—",
-              "sig": clinic_sig(c, c["message_id"], c["plan_id"])} for c in rows]
+              "sig": clinic_sig(flows.order_version(c, c["plan_id"]), c["message_id"], c["ready"], c["provisional"])}
+             for c in rows]
     pending, last_id = pending_stats(conn)
     return {"cases": cases, "pending": pending, "last_pending_id": last_id}
 
 
-def _save_image(file) -> Path:
+def _read_image(file):
     ext = Path(file.filename).suffix.lower()
     if ext not in IMAGE_MAGIC:
         raise ValueError("圖片只收 png、jpg、jpeg")
@@ -171,11 +174,36 @@ def _save_image(file) -> Path:
         raise ValueError("圖片不可超過 5 MB")
     if not data.startswith(IMAGE_MAGIC[ext]):
         raise ValueError("檔案內容不是 png 或 jpg 圖片")
+    return ext, data
+
+
+def _save_image(ext, data) -> Path:
     folder = current_app.config["UPLOAD_DIR"]
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{uuid.uuid4().hex}{ext}"
     path.write_bytes(data)
     return path
+
+
+def _new_message(conn, case, text, ext, data):
+    request_id = request.form.get("request_id")
+    if request_id is None:  # 舊版表單沒有傳送識別碼
+        return True
+    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+        raise ValueError("傳送識別碼格式錯誤")
+    if request.form.get("case_gen") != case["gen"]:
+        raise ValueError("示範案例已重設，請確認目前的案例後再傳送。")
+    fingerprint = hashlib.sha256(json.dumps([text, ext]).encode())
+    fingerprint.update(data)
+    key = (case["id"], request_id)
+    previous = conn.execute("SELECT fingerprint FROM message_requests WHERE case_id = ? AND request_id = ?", key).fetchone()
+    if previous:
+        if previous["fingerprint"] != fingerprint.digest():
+            raise ValueError("重試內容與原訊息不同，請再確認。")
+        return False
+    conn.execute("INSERT INTO message_requests(case_id, request_id, fingerprint) VALUES(?,?,?)",
+                 (*key, fingerprint.digest()))
+    return True
 
 
 def _form_text(name) -> str:
@@ -219,6 +247,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         conn.execute("PRAGMA journal_mode = WAL")  # 輪詢讀取不擋寫入
         if conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 0:
             db.reset_demo(conn)
+        # 單一服務的示範站重啟時，把上次正在處理的回報交給人員，不自動重送飼主訊息。
+        with conn:
+            conn.execute("UPDATE drafts SET body = '' WHERE kind = 'handoff' AND status = 'pending'"
+                         " AND body IS NULL AND id IN (SELECT draft_id FROM draft_sources)")
     finally:
         conn.close()
 
@@ -282,8 +314,12 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             image = None
         if not text.strip() and image is None:
             raise ValueError("訊息不可空白")
-        path = _save_image(image) if image else None
-        flows.owner_message(conn, case_id, text, str(path) if path else None)  # 同步呼叫 LLM，要 5–12 秒
+        ext, data = _read_image(image) if image else ("", b"")
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if _new_message(conn, get_case(conn, case_id), text, ext, data):
+                path = _save_image(ext, data) if image else None
+                flows.owner_message(conn, case_id, text, str(path) if path else None)
         return jsonify(case_state(conn, case_id))
 
     @app.post("/api/case/<int:case_id>/action")
@@ -291,7 +327,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         conn = get_db()
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"))
+        flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"), prompt_id=data.get("prompt_id"))
         return jsonify(case_state(conn, case_id))
 
     @app.get("/uploads/<name>")
@@ -331,19 +367,23 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     @app.get("/clinic/case/<int:case_id>")
     def clinic_case(case_id):
         conn = get_db()
+        conn.execute("BEGIN")  # 表單內容和版本必須取自同一個快照
         state = case_state(conn, case_id)
         case = get_case(conn, case_id)
-        plan = conn.execute("SELECT * FROM drafts WHERE case_id = ? AND kind = 'plan' ORDER BY id DESC LIMIT 1",
-                            (case_id,)).fetchone()
+        plan = flows.latest_plan(conn, case_id)
+        version = flows.order_version(case, plan and plan["id"])
         order = json.loads(case["order_json"]) if case["order_json"] else None
         revision = json.loads(case["revision_json"]) if case["revision_json"] else None
         summary = _clinic_summary(case["summary"], state["messages"])
         # 計畫左邊的「醫囑原文」要是產生這份草稿的那一版：照護中的新版計畫對的是 revision，不是現行醫囑
-        plan = {**dict(plan), "flags": json.loads(plan["flags"] or "[]"), "sent": _fmt(plan["sent_at"], "%m/%d %H:%M"),
+        plan = {**dict(plan), "ready": plan["body"] is not None,
+                "flags": json.loads(plan["flags"] or "[]"), "sent": _fmt(plan["sent_at"], "%m/%d %H:%M"),
                 "order": json.loads(plan["order_json"]) if plan["order_json"] else order} if plan else None
         return render_clinic(
             "clinic_case.html", case=case, state=state, plan=plan, field_labels=flows.FIELD_LABELS,
-            clinic_sig=clinic_sig(case, state["messages"][-1]["id"] if state["messages"] else 0, plan and plan["id"]),
+            clinic_sig=clinic_sig(version, state["messages"][-1]["id"] if state["messages"] else 0,
+                                  plan and plan["ready"], summary and summary.get("provisional")),
+            order_version=version,
             summary=summary, order=order, revision=revision,
             reminder_slots={n: "、".join(f"{h:02d}:00" for h in hours) for n, hours in flows.REMINDER_SLOTS.items()},
             status_label=clinic_status_label(case["status"], revision), disclaimer=DISCLAIMER,
@@ -362,7 +402,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         order = {"meds": meds, "diet": {"text": form.get("diet_text", ""), "days": form.get("diet_days") or "0"},
                  "recheck_days": form.get("recheck_days") or "0",
                  "watch": _form_text("watch"), "note": _form_text("note")}
-        flows.save_order(get_db(), case_id, order)  # 同步呼叫 LLM
+        flows.save_order(get_db(), case_id, order, expected_version=form.get("order_version"))
         return _ok(url_for("clinic_case", case_id=case_id, _anchor="plan"))
 
     @app.post("/clinic/draft/<int:draft_id>/approve")
@@ -380,7 +420,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     def fast_forward(case_id):
         conn = get_db()
         get_case(conn, case_id)
-        if not flows.fast_forward(conn, case_id):
+        if not flows.fast_forward(conn, case_id, expected_id=request.form.get("reminder_id")):
             raise ValueError("沒有尚未送出的提醒")
         return _ok(url_for("clinic_case", case_id=case_id))
 
@@ -405,7 +445,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             "  (SELECT id FROM messages WHERE case_id = d.case_id AND sender = 'owner'"
             f"   AND created_at <= d.created_at AND text NOT IN ({','.join('?' * len(labels))})"
             "   ORDER BY id DESC LIMIT 1))"
-            " WHERE d.status = 'pending' AND d.kind != 'plan' ORDER BY d.id", labels).fetchall()
+            " WHERE d.status = 'pending' AND d.kind != 'plan' AND d.body IS NOT NULL ORDER BY d.id", labels).fetchall()
         drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"), "time": _fmt(r["created_at"], "%m/%d %H:%M")}
                   for r in rows]
         return render_clinic("queue.html", drafts=drafts, short_note=SHORT_NOTE)

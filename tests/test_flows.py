@@ -1265,6 +1265,22 @@ class OrderVersionTest(FlowTest):
     def reminders(self):
         return self.conn.execute("SELECT * FROM reminders WHERE case_id = 1").fetchall()
 
+    def test_identical_resave_keeps_the_later_requests_draft(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+        saved = []
+
+        def slow(_):
+            saved.append(flows.save_order(other, 1, ORDER))
+            return {"steps": ["先送出但較慢的文字"]}
+
+        self.use(steps=[slow, STEPS])
+        with self.assertRaisesRegex(ValueError, "醫囑已經被更新"):
+            flows.save_order(self.conn, 1, ORDER)
+        self.assertEqual([d["id"] for d in self.drafts("plan", "pending")], saved)
+        self.assertEqual(self.body(saved[0]), PLAN_BODY)
+        self.assertFalse(self.conn.in_transaction)
+
     def test_resave_while_llm_is_running_discards_the_older_request(self):
         other = db.connect(self.dir / "test.db")  # 另一個請求（另一條連線）
         self.addCleanup(other.close)

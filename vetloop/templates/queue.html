@@ -27,7 +27,7 @@
       <p>{{ d.summary }}</p>
       {{ guardrail_box(d.flags, 'guardrail-' ~ d.id, '通過：沒有發現病名、診斷用語、嚴重度分級、用藥建議或產品推薦。') }}
     </div>
-    <form class="pane edit" action="{{ url_for('approve', draft_id=d.id) }}" method="post" data-async data-busy="送出中…"
+    <form class="pane edit" action="{{ url_for('approve', draft_id=d.id) }}" method="post" autocomplete="off" data-async data-busy="送出中…"
           {% if d.flags %}data-confirm="護欄有 {{ d.flags|length }} 項提醒，確定仍要核可並送出？"{% endif %}>
       <h3>{{ '回覆（AI 草稿，可編輯）' if d.kind == 'reply' else '回覆（請人員撰寫）' }}</h3>
       <div class="msg-preview">

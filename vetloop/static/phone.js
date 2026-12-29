@@ -11,12 +11,13 @@
   let state = null;     // 最近一次的 /api/case/<id>
   let sending = false;  // 有 POST 在等 LLM：暫停輪詢，免得跟本地泡泡重複
   let pending = null;   // {text, image}：先畫上去的飼主泡泡
+  let retry = null;
+  let composerGen = app.dataset.caseGen;
   let attached = null;  // 選好、還沒送的照片 File
   let attachmentVersion = 0;
   let lastSig = '';
   let pollId = 0, appliedPoll = 0; // 慢回來的舊輪詢不能蓋掉較新的結果或本頁的送出
   let stick = true;     // 內容變長（例如照片載入）時是否維持捲在最底
-  let firstRender = true;
   let toastTimer = 0;
   const seen = {};      // 問診欄位上一次的值，用來標出剛抽到的欄位
 
@@ -82,7 +83,6 @@
       const img = el('img', 'photo');
       img.src = m.image;
       img.alt = '飼主上傳的照片';
-      img.addEventListener('load', () => { if (stick) chat.scrollTop = chat.scrollHeight; });
       b.append(img);
     }
     if (m.text) b.append(textBlock(m.text));
@@ -94,7 +94,7 @@
         const btn = el('button', `chip${a.action === 'confirm' || a.action === 'ack' ? ' primary' : ''}`, a.label);
         btn.type = 'button';
         btn.disabled = sending || !isLive(a, m);
-        btn.addEventListener('click', () => act(a));
+        btn.addEventListener('click', () => act(a, m.id));
         quick.append(btn);
       }
       row.append(quick);
@@ -102,13 +102,28 @@
     return row;
   }
 
+  // 輸入區變高、視窗縮小和圖片載入都會改變底部位置。上滑閱讀時不把人拉回最新訊息。
+  let followedTo = 0;
+  chat.addEventListener('scroll', () => {
+    // 照片載入和瀏覽器自動定位可能先把內容往下推，只有往上捲離底部時才停止跟隨。
+    stick = (stick && chat.scrollTop >= followedTo) || chat.scrollHeight - chat.scrollTop - chat.clientHeight < 90;
+    if (stick) followedTo = chat.scrollTop;
+  }, { passive: true });
+  function followLatest() {
+    if (!stick) return;
+    chat.scrollTop = chat.scrollHeight;
+    followedTo = chat.scrollTop;
+  }
+  const resize = new ResizeObserver(followLatest);
+  resize.observe(chat);
+  resize.observe(list);
+
   function renderChat() {
     if (!state) return;
     const sig = state.messages.map((m) => m.id + ':' + m.actions.map((a) => +isLive(a, m)).join('')).join('|')
       + '#' + (pending ? pending.text + (pending.image ? '+img' : '') : '') + sending;
     if (sig === lastSig) return;
     lastSig = sig;
-    const nearBottom = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 90;
     const rows = state.messages.map(bubble);
     if (pending) {
       const b = el('div', 'bubble');
@@ -122,9 +137,8 @@
     }
     list.replaceChildren(...rows);
     typing.hidden = !sending;
-    stick = nearBottom || sending || firstRender;
-    if (stick) chat.scrollTo({ top: chat.scrollHeight, behavior: firstRender ? 'instant' : 'smooth' });
-    firstRender = false;
+    if (sending) stick = true;
+    followLatest();
   }
 
   // ---- 問診欄位面板 ----
@@ -156,6 +170,7 @@
 
   function update(next) {
     state = next;
+    if (!input.value && !attached) composerGen = next.case.gen;
     renderPanel();
     renderChat();
   }
@@ -202,6 +217,7 @@
 
   function setAttachment(file) {
     attachmentVersion++;
+    if (retry && retry.file !== file) retry = null;
     const thumb = $('attach-thumb');
     if (attached) URL.revokeObjectURL(thumb.src);
     attached = file;
@@ -214,7 +230,17 @@
   async function send(file = attached) {
     const text = input.value.trim();
     if (sending || (!text && !file)) return;
+    if (state && composerGen !== state.case.gen) {
+      if (!confirm('示範案例已重設，確定要將這則內容傳到目前的案例嗎？')) return;
+      composerGen = state.case.gen;
+      retry = null;
+    }
+    // 只有失敗後重送原文和同一附件才沿用識別碼。另打一則相同文字仍是新回報。
+    const id = retry && retry.text === text && retry.file === file ? retry.id : crypto.randomUUID().replaceAll('-', '');
+    retry = null;
     const form = new FormData();
+    form.append('request_id', id);
+    form.append('case_gen', composerGen);
     form.append('text', text);
     if (file) form.append('image', file, file.name);
     const preview = file ? URL.createObjectURL(file) : null;
@@ -222,20 +248,21 @@
     setAttachment(null);
     await run({ text, image: preview },
       () => api(`/api/case/${caseId}/message`, { method: 'POST', body: form }, POST_TIMEOUT_MS),
-      () => { input.value = text; setAttachment(file); });
+      () => { retry = { id, text, file }; input.value = text; setAttachment(file); });
     if (preview) URL.revokeObjectURL(preview);
   }
 
-  async function act(action) {
+  async function act(action, messageId) {
     if (sending) return;
     await run({ text: action.label },
       () => api(`/api/case/${caseId}/action`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: action.action, reminder_id: action.reminder_id ?? null }),
+        body: JSON.stringify({ action: action.action, reminder_id: action.reminder_id ?? null, prompt_id: messageId }),
       }, POST_TIMEOUT_MS));
   }
 
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
+  input.addEventListener('input', () => { retry = null; });
   input.addEventListener('keydown', (e) => {
     // 注音／拼音選字時的 Enter 是選字，不是送出
     if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) e.preventDefault();

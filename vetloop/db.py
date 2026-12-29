@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY AUTOINCREMENT, case_id INTEGER REFERENCES cases(id),
     sender TEXT CHECK(sender IN ('owner','ai','vet','system')),
     text TEXT, image TEXT, actions TEXT DEFAULT '[]', created_at TEXT);
+-- 只記錄同一次傳送的識別碼和內容指紋，案例重設時一併清除。
+CREATE TABLE IF NOT EXISTS message_requests(
+    case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL, fingerprint BLOB NOT NULL,
+    PRIMARY KEY(case_id, request_id));
 -- reminders、alerts 也用 AUTOINCREMENT：Demo 重設後 id 不重用，背景排程或舊頁面拿著舊 id 不會動到新資料
 CREATE TABLE IF NOT EXISTS reminders(
     id INTEGER PRIMARY KEY AUTOINCREMENT, case_id INTEGER REFERENCES cases(id), kind TEXT,

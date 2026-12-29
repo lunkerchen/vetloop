@@ -3,7 +3,7 @@
 {% block head %}<link rel="stylesheet" href="{{ url_for('static', filename='phone.css') }}">{% endblock %}
 {% block body_class %}phone-page{% endblock %}
 {% block body %}
-<main class="stage" id="phone-app" data-case-id="{{ case.id }}">
+<main class="stage" id="phone-app" data-case-id="{{ case.id }}" data-case-gen="{{ case.gen }}">
   <div class="device"><!-- 機身：iPhone 18 Pro Max 冰川藍色 -->
     <section class="phone" aria-label="飼主的手機畫面">
       <div class="status-bar" aria-hidden="true"><!-- iOS 狀態列與動態島，純裝飾 -->

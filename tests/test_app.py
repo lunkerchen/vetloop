@@ -394,6 +394,55 @@ class UploadTest(AppTest):
 
 
 class ErrorAndPageTest(AppTest):
+    def test_an_open_prompt_cannot_confirm_while_another_window_is_correcting_it(self):
+        self.use(extract=extract(FULL_FIELDS))
+        original = self.say(ALL_SAID).get_json()["messages"][-1]["id"]
+        attempts = []
+
+        def correcting(_):
+            other = self.app.test_client()
+            response = other.post("/api/case/1/action", json={"action": "confirm", "prompt_id": original})
+            attempts.append(response.status_code)
+            return extract({"frequency": "四次"})
+
+        self.use(extract=correcting, summary=SUMMARY)
+        corrected = self.say("更正，總共四次").get_json()
+        self.assertEqual(attempts, [400])
+        current = corrected["messages"][-1]["id"]
+        self.assertNotEqual(current, original)
+        self.assertEqual(corrected["case"]["status"], "awaiting_confirm")
+        self.assertEqual(self.client.post("/api/case/1/action",
+                                          json={"action": "confirm", "prompt_id": current}).status_code, 200)
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id=1")[0][0])
+        self.assertEqual(summary["fields"]["frequency"], "四次")
+
+    def test_stale_confirmation_buttons_cannot_act_on_a_newer_prompt(self):
+        self.use(extract=extract(FULL_FIELDS), summary=SUMMARY)
+        before = self.say(ALL_SAID).get_json()["messages"][-1]["id"]
+        latest = self.say("再補充一下").get_json()
+        current = latest["messages"][-1]["id"]
+        self.assertNotEqual(before, current)
+        for action in ("confirm", "edit"):
+            for invalid in (True, before, 2**63):
+                with self.subTest(action=action, prompt=invalid):
+                    response = self.client.post("/api/case/1/action", json={"action": action, "prompt_id": invalid})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(self.state(), latest)
+        for action in ("edit", "confirm"):
+            self.assertEqual(self.client.post("/api/case/1/action",
+                                               json={"action": action, "prompt_id": current}).status_code, 200)
+        self.assertEqual(self.state()["case"]["status"], "submitted")
+
+    def test_fast_forward_cannot_skip_to_a_different_reminder(self):
+        self.reach_in_care()
+        url = "/clinic/case/1/fast-forward"
+        first = self.state()["reminders"][0]["id"]
+        self.assertEqual(self.client.post(url, data={"reminder_id": first}).status_code, 200)
+        after = self.state()
+        self.assertEqual(self.client.post(url, data={"reminder_id": first}).status_code, 400)
+        self.assertEqual(self.state(), after)
+        self.assertIn(f'name="reminder_id" value="{after["reminders"][1]["id"]}"', self.get_ok("/clinic/case/1"))
+
     def test_incomplete_medication_row_cannot_replace_a_valid_order(self):
         self.reach_submitted()
         self.use(steps=STEPS)
@@ -827,6 +876,62 @@ class ReviseOrderAppTest(AppTest):
     def revise_details(self, html):
         return re.search(r'<details class="revise"([^>]*)>', html)
 
+    def order_form(self):
+        page = self.get_ok("/clinic/case/1")
+        return {**ORDER_FORM, **dict(re.findall(r'name="(order_version)" value="([^"]+)"', page))}
+
+    def test_an_old_order_form_cannot_replace_a_pending_or_approved_revision(self):
+        self.reach_in_care()
+        old = self.order_form()
+        self.revise()
+        pending = self.order_form()
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+
+        def reject(form):
+            state = self.state()
+            before = self.sql("SELECT * FROM drafts")
+            response = self.client.post("/clinic/case/1/order", data={**form, "recheck_days": "4"})
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("醫囑已更新", response.get_json()["error"])
+            self.assertEqual(self.sql("SELECT * FROM drafts"), before)
+            self.assertEqual(self.state(), state)
+
+        reject(old)
+        self.assertEqual(self.client.post(f"/clinic/draft/{plan}/approve",
+                                          data={"final_text": self.plan_body(plan)}).status_code, 200)
+        reject(old)
+        reject(pending)
+        self.assertIsNone(self.sql("SELECT revision_json FROM cases WHERE id=1")[0][0])
+
+    def test_order_version_ignores_chat_but_changes_on_reset_and_first_save(self):
+        self.reach_submitted()
+        old = self.order_form()
+        self.assertIn("order_version", old)
+        self.assertEqual(self.say("我到了").status_code, 200)
+        self.use(steps=STEPS)
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=old).status_code, 200)
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=old).status_code, 400)
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.reach_submitted()
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=old).status_code, 400)
+        self.assertEqual(self.sql("SELECT * FROM drafts"), [])
+
+    def test_unfinished_plan_is_not_approvable_and_completion_notifies_other_windows(self):
+        self.reach_in_care()
+        waiting = []
+
+        def generate(_):
+            html = self.get_ok("/clinic/case/1")
+            self.assertIn("照護計畫尚未完成", html)
+            self.assertNotIn("/approve", html)
+            waiting.append(self.client.get("/api/clinic").get_json()["cases"][0]["sig"])
+            return STEPS_REVISED
+
+        self.use(steps=generate)
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=REVISED_FORM).status_code, 200)
+        self.assertNotEqual(waiting[0], self.client.get("/api/clinic").get_json()["cases"][0]["sig"])
+        self.assertIn("/approve", self.get_ok("/clinic/case/1"))
+
     def test_reports_keep_their_own_text_when_replies_finish_out_of_order(self):
         self.reach_in_care()
 
@@ -1035,6 +1140,151 @@ class ReviseOrderAppTest(AppTest):
         r = self.client.post(f"/clinic/draft/{draft}/approve", data={"final_text": "收到，請依計畫持續用藥，有疑慮請來電。"})
         self.assertEqual(r.status_code, 200)
         self.assertIn("請依計畫持續用藥", self.state()["messages"][-1]["text"])
+
+
+class MessageRetryTest(AppTest):
+    def setUp(self):
+        super().setUp()
+        self.gen = self.sql("SELECT gen FROM cases WHERE id=1")[0][0]
+
+    def submit(self, text, key="a" * 32, photo=None, client=None):
+        data = {"request_id": key, "case_gen": self.gen, "text": text}
+        if photo:
+            data["image"] = (io.BytesIO(photo), "photo.png")
+        return (client or self.client).post("/api/case/1/message", data=data)
+
+    def test_retry_after_lost_response_reuses_the_report_and_its_photo(self):
+        self.reach_in_care()
+        fake = self.use(photo={"description": "白點"}, reply=REPLY)
+        first = self.submit("附圖回報", photo=PNG).get_json()
+        self.assertEqual(self.submit("附圖回報", photo=PNG).get_json(), first)
+        self.assertEqual(fake.kinds(), ["photo", "reply"])
+        self.assertEqual(len(list(self.upload_dir().iterdir())), 1)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 1)
+        self.assertEqual(self.submit("另一次", photo=PNG).status_code, 400)
+        self.assertEqual(self.submit("附圖回報", photo=PNG + b"2").status_code, 400)
+        self.assertEqual(self.state(), first)
+        self.assertEqual(self.submit("附圖回報", key="b"*32, photo=PNG).status_code, 200)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 2)
+
+    def test_invalid_request_is_not_recorded_and_restart_remembers_a_valid_send(self):
+        self.assertEqual(self.submit("第一則", key="bad").status_code, 400)
+        self.assertEqual(self.submit("第一則", photo=b"bad").status_code, 400)
+        self.assertEqual(self.state()["messages"], [])
+        self.assertEqual(self.sql("SELECT * FROM message_requests"), [])
+        self.use(extract=extract(FULL_FIELDS))
+        state = self.submit(ALL_SAID).get_json()
+        client = create_app(self.db_path, start_ticker=False).test_client()
+        self.assertEqual(self.submit(ALL_SAID, client=client).get_json(), state)
+        self.assertEqual(self.fake.kinds(), ["extract"])
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.assertEqual(self.sql("SELECT * FROM message_requests"), [])
+
+    def test_retry_during_generation_does_not_start_a_second_reply(self):
+        self.reach_in_care()
+
+        def waiting(_):
+            self.assertEqual(self.submit("正在處理中", client=self.app.test_client()).status_code, 200)
+            return REPLY
+
+        fake = self.use(reply=[waiting, REPLY])
+        self.assertEqual(self.submit("正在處理中").status_code, 200)
+        self.assertEqual(fake.kinds(), ["reply"])
+        self.assertEqual(len(self.sql("SELECT * FROM draft_sources")), 1)
+
+    def test_simultaneous_emergency_retries_trigger_one_alert_and_reset_rejects_old_request(self):
+        barrier = threading.Barrier(4, timeout=5)
+
+        def send(_):
+            client = self.app.test_client()
+            barrier.wait()
+            self.assertEqual(self.submit("剛剛吞了一段繩子", client=client).status_code, 200)
+
+        self.run_threads(send, 4)
+        self.assertEqual(self.client.get("/api/alerts").get_json()["unseen"], 1)
+        self.assertEqual(len(self.state()["messages"]), 2)
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.assertEqual(self.submit("剛剛吞了一段繩子").status_code, 400)
+        self.assertEqual(self.state()["messages"], [])
+        self.assertEqual(self.sql("PRAGMA foreign_key_check"), [])
+
+
+class InterruptionTest(AppTest):
+    @staticmethod
+    def interrupt(_):
+        raise SystemExit()
+
+    def restart(self):
+        self.app = create_app(self.db_path, start_ticker=False)
+        self.client = self.app.test_client()
+
+    def test_interrupted_confirmation_keeps_the_photo_fields_and_one_receipt(self):
+        self.use(extract=extract(FULL_FIELDS), photo={"description": "一張照片"}, summary=self.interrupt)
+        photo = self.say(ALL_SAID, image=True).get_json()["photo"]
+        with self.assertRaises(SystemExit):
+            self.act("confirm")
+        self.restart()
+        state = self.state()
+        self.assertEqual(state["case"]["status"], "submitted")
+        self.assertEqual(sum(m["text"].startswith("已送到") for m in state["messages"]), 1)
+        card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+        self.assertIn("吐了三次", card)
+        self.assertIn(photo, card)
+        self.assertNotIn("正在整理摘要", card)
+        self.assertEqual(self.act("confirm").status_code, 400)
+        self.assertEqual(self.state(), state)
+
+    def test_summary_completion_updates_the_case_view_without_an_extra_receipt(self):
+        def signature():
+            return self.client.get("/api/clinic").get_json()["cases"][0]["sig"]
+
+        before = []
+
+        def finish(_):
+            before.append(signature())
+            self.assertIn("吐了三次", self.get_ok("/clinic/case/1"))
+            return SUMMARY
+
+        self.use(extract=extract(FULL_FIELDS), summary=finish)
+        self.say(ALL_SAID)
+        self.assertEqual(self.act("confirm").status_code, 200)
+        self.assertNotEqual(before[0], signature())
+        self.assertIn(SUMMARY["timeline"], self.get_ok("/clinic/case/1"))
+        self.assertEqual(sum(m["text"].startswith("已送到") for m in self.state()["messages"]), 1)
+
+    def test_interrupted_replies_and_uploads_recover_once_with_their_own_sources(self):
+        self.reach_in_care()
+        self.use(reply=self.interrupt, photo=self.interrupt)
+        with self.assertRaises(SystemExit):
+            self.say("第一則回報")
+        with self.assertRaises(SystemExit):
+            self.say("第二則附圖", image=True)
+        state = self.state()
+        self.restart()
+        self.restart()
+        queue = self.get_ok("/clinic/queue")
+        self.assertEqual(re.findall(r"<blockquote>(.*?)</blockquote>", queue), ["第一則回報", "第二則附圖"])
+        self.assertIn(state["photo"], queue)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 2)
+        self.assertEqual(self.state(), state)
+        self.assertEqual(self.sql("PRAGMA foreign_key_check"), [])
+        self.assertEqual(self.client.post(f"/clinic/draft/{self.draft_id(queue)}/approve",
+                                          data={"final_text": "已收到回報。"}).status_code, 200)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 1)
+
+    def test_reply_being_generated_is_not_available_for_review(self):
+        self.reach_in_care()
+
+        def finish(_):
+            self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 0)
+            self.assertNotIn("/approve", self.get_ok("/clinic/queue"))
+            return REPLY
+
+        self.use(reply=finish)
+        self.assertEqual(self.say("第一則回報").status_code, 200)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 1)
+        self.assertEqual(len(self.sql("SELECT * FROM draft_sources")), 1)
+        self.assertIn(REPLY["reply"], self.get_ok("/clinic/queue"))
 
 
 class ResetTest(AppTest):

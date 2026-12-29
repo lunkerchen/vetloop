@@ -11,7 +11,8 @@
 </div>
 {% endmacro %}
 {% macro order_form(o, label, extra) %}
-  <form action="{{ url_for('post_order', case_id=case.id) }}" method="post" data-async data-busy="AI 產生照護計畫中…">
+  <form action="{{ url_for('post_order', case_id=case.id) }}" method="post" autocomplete="off" data-async data-busy="AI 產生照護計畫中…">
+    <input type="hidden" name="order_version" value="{{ order_version }}">
     <h3 class="f-title">用藥</h3>
     <p class="hint">示範計畫至少需一筆用藥。提醒依每日次數固定排程，「時機」只作文字說明。核可前請核對下方計畫的提醒時間。</p>
     <div id="meds">
@@ -53,6 +54,7 @@
   <section class="card" id="summary">
     <div class="card-head"><h2>問診摘要</h2><span class="tag-ai">AI 整理，供醫師參考</span></div>
     {% if summary %}
+    {% if summary.provisional %}<p class="hint">AI 摘要尚未完成，以下依問診欄位列出。請對照完整對話與照片。</p>{% endif %}
     <p class="timeline">{{ summary.timeline }}</p>
     <dl class="kv">
       {% for key, label in field_labels.items() if summary.fields.get(key) or key != 'history' %}
@@ -101,7 +103,12 @@
     {% endif %}
   </section>
 
-  {% if plan %}
+  {% if plan and not plan.ready %}
+  <section class="card wide" id="plan">
+    <h2>照護計畫尚未完成</h2>
+    <p>請稍候再更新頁面。若產生過程中斷，可在上方核對醫囑後重新產生。</p>
+  </section>
+  {% elif plan %}
   <section class="card wide" id="plan">
     <div class="card-head">
       <h2>照護計畫</h2>
@@ -116,7 +123,7 @@
         <h3>AI 照護計畫草稿{% if plan.status == 'pending' %}<span class="muted">要修改請改左邊的醫囑，重新產生</span>{% endif %}</h3>
         {{ guardrail_box(plan.flags) }}
         {% if plan.status == 'pending' %}
-        <form action="{{ url_for('approve', draft_id=plan.id) }}" method="post" data-async data-busy="送出中…"
+        <form action="{{ url_for('approve', draft_id=plan.id) }}" method="post" autocomplete="off" data-async data-busy="送出中…"
               {% if plan.flags %}data-confirm="護欄有 {{ plan.flags|length }} 項提醒，確定仍要核可並送出？"{% endif %}>
           <div class="msg-preview">
             <div class="preview-head">{{ plan_header }}</div>
@@ -159,6 +166,8 @@
       {% set unsent = state.reminders|rejectattr('sent_at')|list %}
       {% if state.reminders %}
       <form action="{{ url_for('fast_forward', case_id=case.id) }}" method="post" data-async data-busy="送出中…">
+        {% if unsent %}<input type="hidden" name="reminder_id" value="{{ unsent[0].id }}">{% endif %}
+        <p class="form-error" role="alert" hidden></p>
         <button type="submit" class="btn small primary" {{ 'disabled' if not unsent }}>快轉到下一個提醒</button>
       </form>
       {% endif %}
