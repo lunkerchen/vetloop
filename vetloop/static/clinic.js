@@ -107,7 +107,6 @@
   // ---- 新動態提示 ----
   const pill = $('#update-pill');
   pill.addEventListener('click', () => location.reload());
-  const poll = (fn) => setInterval(() => fn().catch(() => {}), POLL_MS); // 失敗就等下一輪
 
   const navBadge = $('[data-pending]');
   const setPending = (n) => {
@@ -117,28 +116,33 @@
   };
 
   const casePage = $('#case-page');
-  if (casePage) {
-    poll(async () => {
-      const s = await request(`/api/case/${casePage.dataset.caseId}`);
-      if (s.sig !== casePage.dataset.sig) pill.hidden = false;
-    });
-  }
-
   const queuePage = $('#queue-page');
-  if (queuePage) {
-    poll(async () => {
-      const s = await request('/api/clinic');
-      setPending(s.pending);
-      if (String(s.pending) !== queuePage.dataset.count) pill.hidden = false;
-    });
+  const listPage = $('#clinic-list');
+  const pollError = $('#poll-error');
+
+  async function refreshClinic() {
+    const s = await request('/api/clinic');
+    setPending(s.pending);
+    if (queuePage && (String(s.pending) !== queuePage.dataset.count ||
+        String(s.last_pending_id) !== queuePage.dataset.lastId)) pill.hidden = false;
+    for (const c of s.cases) {
+      if (casePage && String(c.id) === casePage.dataset.caseId && c.sig !== casePage.dataset.sig) pill.hidden = false;
+      if (listPage) {
+        const badge = $(`[data-status-for="${c.id}"]`);
+        badge.textContent = c.status_label;
+        badge.className = `badge s-${c.status}`;
+        $(`[data-last-for="${c.id}"]`).textContent = c.last;
+      }
+    }
   }
 
   // ---- 案例列表與緊急通知 ----
-  const listPage = $('#clinic-list');
+  let refreshAlerts;
   if (listPage) {
     const box = $('#alerts'), listEl = $('#alert-list'), count = $('#alert-count');
     const baseTitle = document.title;
     let alertSig = null;
+    let seenVersion = 0;
 
     function alertItem(a) {
       const item = el('div', `alert-item${a.seen ? '' : ' new'}`);
@@ -150,7 +154,15 @@
         const ok = el('button', 'btn small', '知道了');
         ok.type = 'button';
         ok.addEventListener('click', async () => {
-          try { renderAlerts(await request(`/api/alerts/${a.id}/seen`, { method: 'POST' })); } catch { /* 下一輪輪詢會更新 */ }
+          ok.disabled = true;
+          try {
+            const data = await request(`/api/alerts/${a.id}/seen`, { method: 'POST' });
+            seenVersion++;
+            renderAlerts(data);
+          } catch {
+            ok.disabled = false;
+            ok.textContent = '標記失敗，重試';
+          }
         });
         actions.append(ok);
       }
@@ -172,14 +184,17 @@
     }
 
     renderAlerts(JSON.parse($('#boot').textContent));
-    poll(async () => {
-      renderAlerts(await request('/api/alerts'));
-      const s = await request('/api/clinic');
-      setPending(s.pending);
-      for (const c of s.cases) {
-        const badge = $(`[data-status-for="${c.id}"]`);
-        if (badge) { badge.textContent = c.status_label; badge.className = `badge s-${c.status}`; }
-      }
-    });
+    refreshAlerts = async () => {
+      const version = seenVersion;
+      const data = await request('/api/alerts');
+      if (version === seenVersion) renderAlerts(data);
+    };
   }
+
+  async function poll() {
+    const results = await Promise.allSettled([refreshClinic(), refreshAlerts?.()]);
+    pollError.hidden = results.every((r) => r.status === 'fulfilled');
+    setTimeout(poll, POLL_MS);
+  }
+  setTimeout(poll, POLL_MS);
 })();

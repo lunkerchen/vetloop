@@ -2,7 +2,7 @@
 {% from "macros.html" import guardrail_box %}
 {% block title %}待審佇列{% endblock %}
 {% block main %}
-<div id="queue-page" data-count="{{ pending }}">
+<div id="queue-page" data-count="{{ pending }}" data-last-id="{{ drafts[-1].id if drafts else 0 }}">
 <div class="page-head">
   <h1>待審佇列</h1>
   <p class="muted">飼主在照護期間傳來的訊息。AI 只起草，醫師核可後才會送給飼主。</p>
@@ -16,8 +16,13 @@
   </header>
   <div class="compare">
     <div class="pane">
-      <h3>飼主最近說</h3>
+      <h3>飼主回報</h3>
       <blockquote>{{ d.owner_text or '（傳了一張照片）' }}</blockquote>
+      {% if d.owner_image %}
+      <a class="photo" href="{{ url_for('uploads', name=d.owner_image) }}" target="_blank" rel="noopener">
+        <img src="{{ url_for('uploads', name=d.owner_image) }}" alt="查看這則回報的原圖">
+      </a>
+      {% endif %}
       <h3>變化摘要<span class="tag-ai">AI 整理</span></h3>
       <p>{{ d.summary }}</p>
       {{ guardrail_box(d.flags, 'guardrail-' ~ d.id, '通過：沒有發現病名、診斷用語、嚴重度分級、用藥建議或產品推薦。') }}

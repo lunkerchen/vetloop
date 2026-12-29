@@ -24,12 +24,13 @@
 .back { font-weight: 600; text-decoration: none; }
 
 .card {
+  min-width: 0; overflow-wrap: anywhere;
   padding: 26px 30px; border: 1.5px solid var(--line); border-radius: 18px; background: #fff;
   box-shadow: 0 8px 24px rgba(16, 24, 40, .05);
 }
 .card h2 { font-size: 25px; }
 .card h3 { margin: 22px 0 8px; font-size: 18px; color: var(--muted); font-weight: 700; }
-.card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .card-head .tag-ai { margin-left: auto; }
 .empty { padding: 18px 0; color: var(--muted); }
 .stack { display: grid; gap: 24px; align-content: start; }
@@ -86,12 +87,13 @@ tr:last-child td { border-bottom: 0; }
 .kv dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
 blockquote { margin: 0 0 8px; padding: 8px 16px; border-left: 4px solid var(--red); border-radius: 0 8px 8px 0; background: var(--soft); }
 .photo { display: flex; gap: 18px; align-items: flex-start; }
-.photo img { width: 180px; border-radius: 12px; }
+.photo img { width: 180px; max-width: 100%; border-radius: 12px; }
+a.photo { width: fit-content; max-width: 100%; }
 .photo figcaption { padding-top: 4px; }
 .open-q { margin: 0; padding-left: 22px; }
 .open-q li { margin-bottom: 4px; }
 
-label { display: block; color: var(--muted); font-size: 15px; font-weight: 600; }
+label { display: block; min-width: 0; color: var(--muted); font-size: 15px; font-weight: 600; }
 input, select, textarea {
   display: block; width: 100%; margin-top: 4px; padding: 9px 12px; border: 1.5px solid #D0D5DD; border-radius: 10px;
   background: #fff; color: var(--ink); font-size: 18px; font-weight: 400;
@@ -121,7 +123,7 @@ label.block { margin-bottom: 12px; }
 
 /* 照護計畫左右對照 */
 .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; align-items: start; }
-.pane { padding: 22px 26px; border: 1.5px solid var(--line); border-radius: 14px; background: var(--soft); }
+.pane { min-width: 0; padding: 22px 26px; border: 1.5px solid var(--line); border-radius: 14px; background: var(--soft); }
 .pane.edit { border-color: var(--red); background: #fff; }
 .pane h3 { margin: 0 0 12px; color: var(--ink); font-size: 20px; }
 .pane h3 .muted { margin-left: 10px; font-size: 15px; font-weight: 400; }
@@ -156,7 +158,7 @@ label.block { margin-bottom: 12px; }
 
 /* 佇列 */
 .draft { margin-bottom: 24px; }
-.draft-head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; font-size: 22px; }
+.draft-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin-bottom: 16px; font-size: 22px; }
 .draft-head time { margin-left: auto; font-size: 16px; }
 .empty-card { padding: 60px; text-align: center; font-size: 20px; }
 
@@ -167,11 +169,53 @@ label.block { margin-bottom: 12px; }
 }
 
 @media (max-width: 1280px) {
-  .list-grid, .case-grid, .compare, .two { grid-template-columns: 1fr; }
+  .list-grid, .case-grid, .compare, .two { grid-template-columns: minmax(0, 1fr); }
   .topbar { padding-right: 150px; gap: 16px; }
   .clinic-title { display: none; }
   .content { padding: 24px 20px 80px; }
   .med-row { grid-template-columns: 1fr 1fr; }
+}
+
+@media (max-width: 760px) {
+  .clinic-page { font-size: 16px; }
+  .topbar { flex-direction: column; align-items: stretch; gap: 4px; height: auto; padding: 8px 14px; }
+  .topbar nav { margin: 0; }
+  .topbar nav a { flex: 1; justify-content: center; min-height: 44px; padding: 6px; }
+  .content { padding: 16px 12px 80px; }
+  .card, .pane, .alerts { padding: 16px 14px; }
+  .card h2, .alerts-head h2 { font-size: 21px; }
+  .page-head { gap: 6px 12px; margin-bottom: 16px; }
+  .page-head h1 { font-size: 26px; }
+  .case-grid, .list-grid, .stack, .two, .compare { gap: 16px; }
+  .btn, .icon-btn, .mic { min-width: 44px; min-height: 44px; }
+  .btn.big { padding: 10px 14px; font-size: 18px; }
+  .badge { white-space: normal; }
+  .cases, .cases tbody { display: block; }
+  .cases thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .cases tr { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 8px; }
+  .cases tr + tr { border-top: 1px solid var(--line); margin-top: 16px; padding-top: 16px; }
+  .cases td { padding: 0; border: 0; }
+  .cases td:nth-child(3), .cases td:nth-child(4), .cases .actions { grid-column: 1 / -1; }
+  .cases td:nth-child(4)::before { content: "最後訊息　"; }
+  .cases .actions a { flex: 1; }
+  .alert-item { padding: 12px; }
+  .alerts.has-new { order: -1; }
+  .alert-item.new { font-size: 18px; }
+  .alert-item .alert-actions { flex-wrap: wrap; }
+  .draft-head { gap: 6px 12px; font-size: 18px; }
+  .empty-card { font-size: 17px; }
+  #plan, #order, #summary { scroll-margin-top: 116px; }
+  .kv { grid-template-columns: 5em minmax(0, 1fr); gap: 6px 10px; padding: 12px; }
+  .photo { flex-wrap: wrap; gap: 4px; }
+  .f-row { display: grid; grid-template-columns: 1fr 1fr; }
+  .f-row .grow { grid-column: 1 / -1; }
+  .f-row .narrow { width: auto; }
+  .med-row:only-child .icon-btn { display: none; }
+  .med-row .icon-btn { grid-column: 2; justify-self: end; }
+  .log li { grid-template-columns: 1fr auto; gap: 4px; }
+  .log-body { grid-column: 1 / -1; grid-row: 2; }
+  .rem th, .rem td { padding: 8px 4px; font-size: 14px; }
+  .update-pill { width: max-content; max-width: calc(100% - 24px); }
 }
 
 /* 照護中修改醫囑：收在現行醫囑下面，有待核可的新版時預設展開 */

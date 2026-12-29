@@ -56,9 +56,10 @@ def clinic_status_label(status, revising) -> str:
     return REVISING_LABEL if status == "in_care" and revising else STATUS_LABELS.get(status, status)
 
 
-def pending_count(conn) -> int:
-    """待審佇列的數量（只算 reply 與 handoff；照護計畫在案例頁核可）。"""
-    return conn.execute("SELECT COUNT(*) FROM drafts WHERE status = 'pending' AND kind != 'plan'").fetchone()[0]
+def pending_stats(conn):
+    """醫囑更新時回覆草稿會換新 id，筆數可能不變。"""
+    return conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM drafts"
+                        " WHERE status = 'pending' AND kind != 'plan'").fetchone()
 
 
 def case_state(conn, case_id) -> dict:
@@ -92,24 +93,73 @@ def case_state(conn, case_id) -> dict:
         "photo": photos[-1] if photos else None,
         "messages": messages, "reminders": reminders,
         "notes": [DISCLAIMER, SHORT_NOTE],  # 這兩段提示文字前端會用小字顯示，但一個字都不省略
-        # 醫院案例頁用它判斷有沒有新動態
+        # 飼主端的版本不含待核可醫囑或草稿的狀態
         "sig": f"{case['gen']}|{case['status']}|{len(messages)}|{sum(bool(r['sent_at']) for r in reminders)}"
                f"|{sum(bool(r['acked_at']) for r in reminders)}",
     }
 
 
+def _legacy_confirm_id(messages):
+    # 舊版手打的按鈕文字與真正的按鈕紀錄相同。取送出回條前、最後一次提示後的確認。
+    prompted, candidate = False, None
+    for m in messages:
+        if m["sender"] == "system" and (m["text"].startswith("已送到") or m["text"] == "收到，已轉給醫院。"):
+            return candidate
+        if m["sender"] == "ai" and m["actions"] == flows.CONFIRM_ACTIONS:
+            prompted, candidate = True, None
+        elif prompted and m["sender"] == "owner" and not m["image"] and m["text"] == flows.ACTION_LABELS["confirm"]:
+            candidate = m["id"]
+    return None
+
+
+def _clinic_summary(raw, messages):
+    if not raw:
+        return None
+    summary = json.loads(raw)
+    confirm_id = summary.get("confirm_id") or _legacy_confirm_id(messages)
+    intake = [m for m in messages if m["sender"] == "owner" and m["id"] < (confirm_id or 0)]
+    if "photo" in summary:
+        photo = url_for("uploads", name=summary["photo"]) if summary["photo"] else None
+    else:
+        latest = next((m for m in reversed(intake) if m["image"]), None)
+        photo = latest["image"] if latest else None
+        summary["photo_desc"] = flows.photo_description(latest, summary.get("photo_desc"))
+    # 顯示整則原訊息，避免摘錄切掉否定語境。符合多則時留給醫師看完整對話。
+    originals = {m["text"] for m in intake if m["text"] and m["text"] not in flows.ACTION_LABELS.values()}
+    quotes = []
+    for quote in summary.get("owner_quotes", [])[:3]:
+        matches = [text for text in originals if quote in text]
+        if len(matches) == 1 and matches[0] not in quotes:
+            quotes.append(matches[0])
+    return {**summary, "photo_url": photo, "owner_quotes": quotes}
+
+
 def alerts_state(conn) -> dict:
-    rows = conn.execute("SELECT * FROM alerts ORDER BY id DESC LIMIT 20").fetchall()
+    rows = conn.execute(
+        "SELECT * FROM alerts WHERE seen = 0 OR id IN (SELECT id FROM alerts ORDER BY id DESC LIMIT 20)"
+        " ORDER BY seen, id DESC").fetchall()
     alerts = [{"id": a["id"], "case_id": a["case_id"], "text": a["text"],
                "time": _fmt(a["created_at"], "%m/%d %H:%M"), "seen": bool(a["seen"])} for a in rows]
     return {"alerts": alerts, "unseen": sum(not a["seen"] for a in alerts)}
 
 
+def clinic_sig(case, message_id, plan_id):
+    return f"{case['gen']}|{case['status']}|{message_id or 0}|{plan_id or 0}|{int(bool(case['revision_json']))}"
+
+
 def clinic_state(conn) -> dict:
+    rows = conn.execute(
+        "SELECT c.id, c.pet_name, c.status, c.gen, c.revision_json IS NOT NULL AS revision_json,"
+        " m.id AS message_id, m.created_at AS last_at,"
+        " (SELECT MAX(id) FROM drafts WHERE case_id = c.id AND kind = 'plan') AS plan_id"
+        " FROM cases c LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE case_id = c.id)"
+        " ORDER BY c.id")
     cases = [{"id": c["id"], "pet_name": c["pet_name"], "status": c["status"],
-              "status_label": clinic_status_label(c["status"], c["revision_json"])}
-             for c in conn.execute("SELECT id, pet_name, status, revision_json FROM cases ORDER BY id")]
-    return {"cases": cases, "pending": pending_count(conn)}
+              "status_label": clinic_status_label(c["status"], c["revision_json"]),
+              "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—",
+              "sig": clinic_sig(c, c["message_id"], c["plan_id"])} for c in rows]
+    pending, last_id = pending_stats(conn)
+    return {"cases": cases, "pending": pending, "last_pending_id": last_id}
 
 
 def _save_image(file) -> Path:
@@ -205,7 +255,8 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return _fmt(iso, "%H:%M")
 
     def render_clinic(template, **context):
-        return render_template(template, pending=pending_count(get_db()), **context)
+        pending = len(context["drafts"]) if "drafts" in context else pending_stats(get_db())[0]
+        return render_template(template, pending=pending, **context)
 
     # ---- 首頁與飼主手機 ----
 
@@ -238,20 +289,9 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     @app.post("/api/case/<int:case_id>/action")
     def post_action(case_id):
         conn = get_db()
-        case = get_case(conn, case_id)
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        action, reminder_id = data.get("action"), data.get("reminder_id")
-        if reminder_id is not None and not isinstance(reminder_id, int):
-            raise ValueError("reminder_id 必須是整數")
-        if action in ("confirm", "edit") and case["status"] != "awaiting_confirm":
-            raise ValueError("目前沒有待確認的整理")
-        if action in ("ack", "problem"):
-            reminder = conn.execute("SELECT acked_at FROM reminders WHERE id = ? AND case_id = ?",
-                                    (reminder_id, case_id)).fetchone()
-            if reminder is not None and reminder["acked_at"]:
-                raise ValueError("這則提醒已經回報過了")
-        flows.owner_action(conn, case_id, action, reminder_id)
+        flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"))
         return jsonify(case_state(conn, case_id))
 
     @app.get("/uploads/<name>")
@@ -282,7 +322,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     def clinic():
         conn = get_db()
         cases = conn.execute(
-            "SELECT c.*, (SELECT MAX(created_at) FROM messages WHERE case_id = c.id) AS last_at"
+            "SELECT c.*, (SELECT created_at FROM messages WHERE case_id = c.id ORDER BY id DESC LIMIT 1) AS last_at"
             " FROM cases c ORDER BY c.id").fetchall()
         rows = [{**dict(c), "status_label": clinic_status_label(c["status"], c["revision_json"]),
                  "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—"} for c in cases]
@@ -297,20 +337,27 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
                             (case_id,)).fetchone()
         order = json.loads(case["order_json"]) if case["order_json"] else None
         revision = json.loads(case["revision_json"]) if case["revision_json"] else None
+        summary = _clinic_summary(case["summary"], state["messages"])
         # 計畫左邊的「醫囑原文」要是產生這份草稿的那一版：照護中的新版計畫對的是 revision，不是現行醫囑
         plan = {**dict(plan), "flags": json.loads(plan["flags"] or "[]"), "sent": _fmt(plan["sent_at"], "%m/%d %H:%M"),
                 "order": json.loads(plan["order_json"]) if plan["order_json"] else order} if plan else None
         return render_clinic(
             "clinic_case.html", case=case, state=state, plan=plan, field_labels=flows.FIELD_LABELS,
-            summary=json.loads(case["summary"]) if case["summary"] else None, order=order, revision=revision,
-            status_label=clinic_status_label(case["status"], revision), disclaimer=DISCLAIMER)
+            clinic_sig=clinic_sig(case, state["messages"][-1]["id"] if state["messages"] else 0, plan and plan["id"]),
+            summary=summary, order=order, revision=revision,
+            reminder_slots={n: "、".join(f"{h:02d}:00" for h in hours) for n, hours in flows.REMINDER_SLOTS.items()},
+            status_label=clinic_status_label(case["status"], revision), disclaimer=DISCLAIMER,
+            plan_header=flows.plan_header(case["vet_name"], case["status"] == "in_care",
+                                          any(not r["sent_at"] for r in state["reminders"])))
 
     @app.post("/clinic/case/<int:case_id>/order")
     def post_order(case_id):
         form = request.form
+        columns = [form.getlist(k) for k in ("med_name", "med_times", "med_timing", "med_days")]
+        if len({len(column) for column in columns}) != 1:
+            raise ValueError("用藥欄位不完整，請確認每一筆用藥後再送出")
         meds = [{"name": name, "times_per_day": times, "timing": timing, "days": days}
-                for name, times, timing, days in zip(form.getlist("med_name"), form.getlist("med_times"),
-                                                     form.getlist("med_timing"), form.getlist("med_days"))
+                for name, times, timing, days in zip(*columns)
                 if name.strip() or timing.strip()]  # 整列空白的跳過
         order = {"meds": meds, "diet": {"text": form.get("diet_text", ""), "days": form.get("diet_days") or "0"},
                  "recheck_days": form.get("recheck_days") or "0",
@@ -348,14 +395,16 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     @app.get("/clinic/queue")
     def queue():
         conn = get_db()
-        # 「飼主最近說」：草稿建立當下（含）最後一則飼主訊息，不算「已餵」這類按鈕文字
+        # 新草稿直接對應原訊息。只有舊資料需要依時間找最近的一則，略過按鈕文字。
         labels = tuple(flows.ACTION_LABELS.values())
         rows = conn.execute(
-            "SELECT d.*, c.pet_name, c.owner_name, c.vet_name,"
-            " (SELECT text FROM messages WHERE case_id = d.case_id AND sender = 'owner'"
-            f"  AND created_at <= d.created_at AND text NOT IN ({','.join('?' * len(labels))})"
-            "  ORDER BY id DESC LIMIT 1) AS owner_text"
+            "SELECT d.*, c.pet_name, c.owner_name, c.vet_name, m.text AS owner_text, m.image AS owner_image"
             " FROM drafts d JOIN cases c ON c.id = d.case_id"
+            " LEFT JOIN draft_sources s ON s.draft_id = d.id"
+            " LEFT JOIN messages m ON m.case_id = d.case_id AND m.id = COALESCE(s.message_id,"
+            "  (SELECT id FROM messages WHERE case_id = d.case_id AND sender = 'owner'"
+            f"   AND created_at <= d.created_at AND text NOT IN ({','.join('?' * len(labels))})"
+            "   ORDER BY id DESC LIMIT 1))"
             " WHERE d.status = 'pending' AND d.kind != 'plan' ORDER BY d.id", labels).fetchall()
         drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"), "time": _fmt(r["created_at"], "%m/%d %H:%M")}
                   for r in rows]

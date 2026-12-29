@@ -36,6 +36,10 @@ CREATE TABLE IF NOT EXISTS drafts(
     status TEXT DEFAULT 'pending' CHECK(status IN ('pending','sent')),
     edited INTEGER DEFAULT 0, created_at TEXT, sent_at TEXT,
     order_json TEXT);  -- plan 草稿：產生它的那一版醫囑，核可時要和案例目前的醫囑一致
+-- 同秒回報或 AI 回覆順序顛倒時，仍能查到觸發草稿的原話和照片。舊草稿沒有對應列。
+CREATE TABLE IF NOT EXISTS draft_sources(
+    draft_id INTEGER PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS alerts(
     id INTEGER PRIMARY KEY AUTOINCREMENT, case_id INTEGER REFERENCES cases(id), text TEXT,
     created_at TEXT, seen INTEGER DEFAULT 0);

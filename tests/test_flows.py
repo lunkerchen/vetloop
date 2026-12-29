@@ -480,6 +480,7 @@ class EmergencyTest(FlowTest):
             flows.owner_message(self.conn, 1, "   ")
         with self.assertRaises(LookupError):
             flows.owner_message(self.conn, 99, "你好")
+        self.assertFalse(self.conn.in_transaction)
 
 
 class IntakeTest(FlowTest):
@@ -674,6 +675,28 @@ class IntakeTest(FlowTest):
 
 
 class ConfirmTest(FlowTest):
+    def test_confirming_a_legacy_emergency_upload_excludes_the_stale_description(self):
+        self.set_status("awaiting_confirm")
+        with self.conn:
+            self.conn.execute("UPDATE cases SET photo_desc = '上一張的描述' WHERE id = 1")
+            self.conn.execute("INSERT INTO messages(case_id, sender, text, image)"
+                              " VALUES(1, 'owner', '剛剛吞了一段繩子', 'latest.png')")
+        fake = self.use(summary={"timeline": "已收到照片"})
+        flows.owner_action(self.conn, 1, "confirm")
+        self.assertIsNone(json.loads(fake.calls[0]["user"])["photo"])
+        summary = json.loads(self.case()["summary"])
+        self.assertEqual(summary["photo"], "latest.png")
+        self.assertIsNone(summary["photo_desc"])
+
+    def test_quotes_must_be_verbatim_from_one_message_and_at_most_three(self):
+        self.use(extract=extract(FULL_FIELDS), summary={
+            "timeline": "從昨天晚上開始",
+            "owner_quotes": ["新編的話", "吐了三次", "精神還好", "沒有吃藥", "排便正常"]})
+        flows.owner_message(self.conn, 1, ALL_SAID)
+        flows.owner_action(self.conn, 1, "confirm")
+        summary = json.loads(self.case()["summary"])
+        self.assertEqual(summary["owner_quotes"], ["吐了三次", "精神還好", "沒有吃藥"])
+
     def test_confirm_builds_summary_and_drops_unsafe_items(self):
         """驗收：confirm 後 submitted、summary 有 timeline／open_questions；含「疑似」的 open_question 被丟掉。"""
         self.set_status("awaiting_confirm")
@@ -771,6 +794,7 @@ class OrderTest(FlowTest):
             with self.assertRaises(ValueError) as cm:
                 flows.save_order(self.conn, 1, ORDER)
             self.assertIn("還沒送到醫院", str(cm.exception))
+            self.assertFalse(self.conn.in_transaction)
         self.assertEqual((self.case()["order_json"], self.case()["revision_json"]), (None, None))
         self.assertEqual(self.drafts(), [])
 
@@ -844,6 +868,22 @@ class OrderTest(FlowTest):
 
 
 class ApproveTest(FlowTest):
+    def test_handoff_cannot_present_the_first_unapproved_order_as_current(self):
+        self.set_status("submitted")
+        self.use(steps=STEPS)
+        plan = flows.save_order(self.conn, 1, ORDER)
+        flows.owner_message(self.conn, 1, "請問醫囑確認了嗎？")
+        handoff = self.drafts("handoff")[0]["id"]
+        text = "醫囑列的是示範藥A。"
+        with self.assertRaisesRegex(ValueError, "首份照護計畫還沒核可"):
+            flows.approve_draft(self.conn, handoff, text)
+        self.assertEqual(self.messages("vet"), [])
+        self.assertEqual(self.reminders(), [])
+        self.assertEqual(self.drafts("handoff")[0]["status"], "pending")
+        flows.approve_draft(self.conn, plan, self.body(plan), now=NOW)
+        flows.approve_draft(self.conn, handoff, text, now=NOW)
+        self.assertIn(text, self.messages("vet")[-1]["text"])
+
     def test_approve_plan_sends_vet_message_with_disclaimer_and_creates_reminders(self):
         """驗收：核可後訊息含「這是王醫師的醫囑」與完整 DISCLAIMER；2 次 x 5 天 = 10 則用藥提醒 + 1 則回診提醒。"""
         self.set_status("submitted")
@@ -1000,6 +1040,21 @@ class InCareTest(FlowTest):
 
 
 class ReminderTest(FlowTest):
+    def test_overdue_reminders_show_the_original_slot_and_actual_recheck_date(self):
+        self.make_in_care()
+        late = "2026-10-29T09:00:00+08:00"
+        self.assertEqual(flows.tick(self.conn, now=late), 7)
+        sent = self.messages("ai")
+        self.assertIn("2026/10/26 20:00", sent[0]["text"])
+        self.assertIn("示範藥A，飯後", sent[0]["text"])
+        self.assertFalse(any("該餵" in m["text"] or "明天" in m["text"] for m in sent))
+        recheck = next(m for m in sent if "回診日" in m["text"])
+        self.assertIn("2026/10/29", recheck["text"])
+        self.assertEqual(json.loads(recheck["actions"]), [])
+        self.assertTrue(all(m["text"].endswith(guardrail.SHORT_NOTE) for m in sent))
+        self.assertEqual([m["text"] for m in sent], [r["text"] for r in self.reminders() if r["sent_at"]])
+        self.assertEqual(flows.tick(self.conn, now=late), 0)
+
     def test_tick_only_sends_due_reminders_and_ack_records_time(self):
         """驗收：tick 只送到期的提醒；ack 記下 acked_at。"""
         self.make_in_care()
@@ -1066,6 +1121,7 @@ class ReminderTest(FlowTest):
             flows.owner_action(self.conn, 1, "problem", reminder_id=None)
         self.assertEqual(len(self.messages()), count)
 
+    @mock.patch.object(db, "now", lambda: NOW)  # 在核可當下快轉，不受執行測試的日期影響
     def test_fast_forward_sends_next_unsent_reminder(self):
         self.make_in_care()
         self.assertFalse(flows.fast_forward(self.conn, 2))  # 沒有提醒
@@ -1308,6 +1364,18 @@ class ReviseOrderTest(FlowTest):
     def approve_revision(self, draft_id, now=LATER):
         flows.approve_draft(self.conn, draft_id, self.body(draft_id), now=now)
 
+    def test_followup_counts_only_reminders_for_the_current_plan(self):
+        flows.tick(self.conn, now=LATER)
+        old = self.reminders()[0]["id"]
+        self.approve_revision(self.revise())
+        flows.owner_action(self.conn, 1, "ack", reminder_id=old)
+        self.use(reply={"change_summary": "今天的回報", "reply": "收到。", "confidence": 1})
+        flows.owner_message(self.conn, 1, "今天精神很好")
+        self.assertEqual(json.loads(self.fake.calls[-1]["user"])["reminders"], {"sent": 0, "acked": 0})
+        flows.tick(self.conn, now="2026-10-27T20:00:00+08:00")
+        flows.owner_message(self.conn, 1, "又回報一次")
+        self.assertEqual(json.loads(self.fake.calls[-1]["user"])["reminders"], {"sent": 1, "acked": 0})
+
     def snapshot(self):
         """核可前後要拿來比對「什麼都沒動」的資料。"""
         case = self.case()
@@ -1403,6 +1471,22 @@ class ReviseOrderTest(FlowTest):
         self.use(reply=approve_meanwhile)
         flows.owner_message(self.conn, 1, "今天沒吐")
         self.assertEqual(json.loads(self.case()["order_json"]), REVISED)
+        self.assertEqual(self.drafts("reply"), [])
+        self.assertEqual(json.loads(self.drafts("handoff", "pending")[0]["flags"]), [flows.STALE_FLAG])
+
+    def test_reapproval_with_unchanged_order_invalidates_an_inflight_reply(self):
+        draft_id = self.revise(order=ORDER, steps=STEPS)
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def approve_while_drafting(user):
+            flows.approve_draft(other, draft_id, self.body(draft_id), now=LATER)
+            return {"change_summary": "今天沒吐", "reply": "已收到。", "confidence": 1}
+
+        self.use(reply=approve_while_drafting)
+        flows.owner_message(self.conn, 1, "今天沒吐")
+        self.assertEqual(json.loads(self.case()["order_json"]), ORDER)
+        self.assertEqual(len(self.drafts("plan", "sent")), 2)
         self.assertEqual(self.drafts("reply"), [])
         self.assertEqual(json.loads(self.drafts("handoff", "pending")[0]["flags"]), [flows.STALE_FLAG])
 
@@ -1806,6 +1890,18 @@ class IntakeRaceTest(FlowTest):
         self.assertEqual(json.loads(self.case()["fields"]), {"chief": "一直在吐"})
         self.assertEqual(self.drafts(), [])
         self.assertEqual(len(self.messages("ai")), 1)
+
+    def test_slow_photo_cannot_overwrite_a_newer_photo_description(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def slow_photo(_):
+            flows.owner_message(other, 1, "第二張", image_path="second.png")
+            return {"description": "一個黃點"}
+
+        self.use(photo=[slow_photo, {"description": "兩個白點"}], extract=extract({}))
+        flows.owner_message(self.conn, 1, "第一張", image_path="first.png")
+        self.assertEqual(self.case()["photo_desc"], "兩個白點")
 
     def test_photo_description_is_not_written_back_if_status_changed(self):
         png = self.dir / "vomit.png"

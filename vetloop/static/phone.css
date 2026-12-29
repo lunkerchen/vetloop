@@ -95,8 +95,8 @@
 @keyframes bounce { 0%, 60%, 100% { transform: translateY(0); } 30% { transform: translateY(-5px); } }
 
 .toast {
-  position: absolute; left: 14px; right: 14px; bottom: 146px; z-index: 5; padding: 10px 14px; border-radius: 12px;
-  background: var(--red); color: #fff; font-size: 15px; box-shadow: 0 8px 20px rgba(215, 38, 61, .35);
+  flex: none; padding: 8px 14px; overflow-wrap: anywhere;
+  background: var(--red-soft); color: var(--red-dark); font-size: 15px;
 }
 
 .composer { background: #fff; border-top: 1px solid var(--line); padding: 10px 12px 26px; } /* 下方留給 Home 指示條 */

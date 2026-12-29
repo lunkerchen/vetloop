@@ -1,10 +1,12 @@
 {# 醫囑原文：照獸醫填的內容原樣顯示 #}
-{% macro order_view(o) %}
+{% macro order_view(o, reminder_slots) %}
 <div class="order-view">
   <h4>用藥</h4>
   <ul>
     {% for m in o.meds %}
-    <li><strong>{{ m.name }}</strong>　每日 {{ m.times_per_day }} 次{% if m.timing %}，{{ m.timing }}{% endif %}，連續 {{ m.days }} 天</li>
+    <li><strong>{{ m.name }}</strong>　每日 {{ m.times_per_day }} 次{% if m.timing %}，{{ m.timing }}{% endif %}，連續 {{ m.days }} 天
+      <br><span class="muted">固定提醒時間為台北時間 {{ reminder_slots[m.times_per_day] }}</span>
+    </li>
     {% endfor %}
   </ul>
   {% if o.diet.text %}<h4>飲食</h4><p>{{ o.diet.text }}{% if o.diet.days %}（{{ o.diet.days }} 天）{% endif %}</p>{% endif %}

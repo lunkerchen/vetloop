@@ -289,6 +289,21 @@ class DemoScriptTest(AppTest):
 
 
 class EmergencyTest(AppTest):
+    def test_unread_alerts_survive_the_recent_history_limit(self):
+        for i in range(21):
+            self.assertEqual(self.say(f"誤食，通知 {i}").status_code, 200)
+        data = self.client.get("/api/alerts").get_json()
+        self.assertEqual(data["unseen"], 21)
+        self.assertEqual(len(data["alerts"]), 21)
+        oldest = data["alerts"][-1]["id"]
+        self.sql_write("UPDATE alerts SET seen = 1 WHERE id != ?", (oldest,))
+        boot = self.boot(self.get_ok("/clinic"))
+        self.assertEqual(boot["unseen"], 1)
+        self.assertEqual([a["id"] for a in boot["alerts"] if not a["seen"]], [oldest])
+        after = self.client.post(f"/api/alerts/{oldest}/seen").get_json()
+        self.assertEqual(after["unseen"], 0)
+        self.assertEqual(len(after["alerts"]), 20)
+
     def test_emergency_creates_alert_without_llm(self):
         r = self.say("牠剛剛好像吞了一段繩子", case=2)
         self.assertEqual(r.status_code, 200)
@@ -319,8 +334,10 @@ class UploadTest(AppTest):
         return list(self.upload_dir().glob("*")) if self.upload_dir().exists() else []
 
     def post_file(self, name, content, text="看照片"):
-        return self.client.post("/api/case/1/message", content_type="multipart/form-data",
-                                data={"text": text, "image": (io.BytesIO(content), name)})
+        response = self.client.post("/api/case/1/message", content_type="multipart/form-data",
+                                    data={"text": text, "image": (io.BytesIO(content), name)})
+        self.addCleanup(response.request.input_stream.close)  # 大型測試表單會由 Werkzeug 暫存成檔案
+        return response
 
     def test_rejects_bad_uploads(self):
         """驗收 1：.exe 或超過 5 MB 回 400，而且不留下檔案、不呼叫 LLM。"""
@@ -377,6 +394,54 @@ class UploadTest(AppTest):
 
 
 class ErrorAndPageTest(AppTest):
+    def test_incomplete_medication_row_cannot_replace_a_valid_order(self):
+        self.reach_submitted()
+        self.use(steps=STEPS)
+        url = "/clinic/case/1/order"
+        self.assertEqual(self.client.post(url, data=ORDER_FORM).status_code, 200)
+        before = self.sql("SELECT * FROM drafts")
+        form = {**ORDER_FORM, "med_name": ["示範藥A", "示範藥B"], "med_times": ["2", "1"],
+                "med_timing": ["飯後", "睡前"]}
+        response = self.client.post(url, data=form)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("用藥", response.get_json()["error"])
+        self.assertEqual(self.sql("SELECT * FROM drafts"), before)
+        self.assertEqual(self.client.post(url, data={**form, "med_days": ["5", "3"]}).status_code, 200)
+        self.assertIn("示範藥B", self.sql("SELECT body FROM drafts")[0]["body"])
+
+    def test_only_medication_reminders_take_actions_and_ids_must_be_integers(self):
+        self.reach_in_care()
+        self.sql_write("UPDATE reminders SET sent_at = due_at")
+        recheck = next(r["id"] for r in self.state()["reminders"] if r["kind"] == "recheck")
+        before = self.state()
+        for bad in (True, 2**63, recheck):
+            for action in ("ack", "problem"):
+                with self.subTest(action=action, reminder=bad):
+                    self.assertEqual(self.act(action, bad).status_code, 400)
+        self.assertEqual(self.state(), before)
+
+    def test_concurrent_ack_records_one_owner_report(self):
+        self.reach_in_care()
+        self.sql_write("UPDATE reminders SET sent_at = due_at WHERE id = 1")
+        barrier = threading.Barrier(2, timeout=5)
+        original = flows.owner_action
+        statuses = []
+
+        def simultaneous_action(*args, **kwargs):
+            barrier.wait()
+            return original(*args, **kwargs)
+
+        def report(_):
+            response = self.app.test_client().post("/api/case/1/action", json={"action": "ack", "reminder_id": 1})
+            statuses.append(response.status_code)
+
+        with mock.patch.object(flows, "owner_action", simultaneous_action):
+            self.run_threads(report, 2)
+        self.assertEqual(sorted(statuses), [200, 400])
+        texts = [m["text"] for m in self.state()["messages"]]
+        self.assertEqual(texts.count("已餵"), 1)
+        self.assertEqual(texts.count("已記錄，謝謝您。"), 1)
+
     def test_unknown_case_is_404(self):
         for method, url in [("get", "/phone/9"), ("get", "/api/case/9"), ("get", "/clinic/case/9"),
                             ("post", "/api/case/9/message"), ("post", "/api/case/9/action"),
@@ -649,6 +714,94 @@ class R1Round1Test(AppTest):
 class C1Round3Test(AppTest):
     """C1 第 3、4 輪：飼主端面板只是示意的系統紀錄；照片描述只留在醫院端。"""
 
+    def test_clinic_quotes_keep_negation_and_use_only_messages_before_confirmation(self):
+        said = ALL_SAID + "，我沒有說牠現在有喝水"
+        self.use(extract=extract(FULL_FIELDS), summary={**SUMMARY, "owner_quotes": ["有喝水", "吐了三次"]})
+        self.say(said)
+        self.assertEqual(self.act("confirm").status_code, 200)
+        self.say("現在有喝水了")
+        card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+        self.assertEqual(re.findall(r"<blockquote>(.*?)</blockquote>", card, re.S), [said])
+
+    def test_legacy_summary_recovers_only_the_confirmed_photo_without_rewriting_it(self):
+        self.use(extract=extract(FULL_FIELDS), photo={"description": "地板上有一小攤黃色液體"}, summary=SUMMARY)
+        first = self.say(ALL_SAID, image=True).get_json()["photo"]
+        self.assertEqual(self.act("confirm").status_code, 200)
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])
+        del summary["photo"]
+        del summary["confirm_id"]
+        for extra in (False, True):
+            if extra:
+                second = self.say("再補一張", image=True).get_json()["photo"]
+            for desc in ("地板上有一小攤黃色液體", None):
+                with self.subTest(extra=extra, desc=desc):
+                    raw = json.dumps({**summary, "photo_desc": desc})
+                    self.sql_write("UPDATE cases SET summary = ? WHERE id = 1", (raw,))
+                    card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+                    self.assertIn(first, card)
+                    if extra:
+                        self.assertNotIn(second, card)
+                    self.assertEqual(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0], raw)
+
+    def test_later_photo_is_not_in_a_summary_confirmed_without_one(self):
+        self.use(extract=extract(FULL_FIELDS), summary=SUMMARY, photo={"description": "一個白點"})
+        self.say(ALL_SAID)
+        self.assertEqual(self.act("confirm").status_code, 200)
+        later = self.say("再補一張", image=True).get_json()["photo"]
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])
+        self.assertIsNone(summary.pop("photo"))
+        del summary["confirm_id"]
+        for legacy in (False, True):
+            if legacy:
+                self.sql_write("UPDATE cases SET summary = ? WHERE id = 1", (json.dumps(summary),))
+            card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+            self.assertNotIn(later, card)
+
+    def test_legacy_summary_uses_the_confirm_button_not_a_typed_label(self):
+        self.use(extract=extract(FULL_FIELDS), photo=[{"description": "一個黃點"}, {"description": "兩個白點"}],
+                 summary={**SUMMARY, "owner_quotes": ["第二張"]})
+        first = self.say(ALL_SAID, image=True).get_json()["photo"]
+        self.assertEqual(self.say("正確，送出").get_json()["case"]["status"], "awaiting_confirm")
+        second = self.say("這是第二張", image=True).get_json()["photo"]
+        self.assertEqual(self.act("confirm").status_code, 200)
+        self.say("正確，送出")
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])
+        del summary["confirm_id"], summary["photo"]
+        self.sql_write("UPDATE cases SET summary = ? WHERE id = 1", (json.dumps(summary),))
+        card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+        self.assertNotIn(first, card)
+        self.assertIn(second, card)
+        self.assertIn("兩個白點", card)
+        self.assertIn("<blockquote>這是第二張</blockquote>", card)
+
+    def test_legacy_emergency_photo_does_not_inherit_an_earlier_description(self):
+        self.use(extract=extract(FULL_FIELDS), photo={"description": "一個黃點"}, summary=SUMMARY)
+        self.say(ALL_SAID, image=True)
+        latest = self.say("剛剛吞了一段繩子", image=True).get_json()["photo"]
+        self.assertEqual(self.act("confirm").status_code, 200)
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])
+        self.assertIsNone(summary["photo_desc"])
+        del summary["confirm_id"], summary["photo"]
+        summary["photo_desc"] = "一個黃點"
+        self.sql_write("UPDATE cases SET summary = ? WHERE id = 1", (json.dumps(summary),))
+        card = re.search(r'id="summary">.*?</section>', self.get_ok("/clinic/case/1"), re.S).group(0)
+        self.assertIn(latest, card)
+        self.assertNotIn("一個黃點", card)
+
+    def test_submitted_summary_keeps_the_confirmed_photo_after_another_upload(self):
+        self.use(extract=extract(FULL_FIELDS), photo=[{"description": "一小攤黃色液體"}, {"description": "兩個白點"}],
+                 summary=SUMMARY)
+        first = self.say(ALL_SAID, image=True).get_json()["photo"]
+        self.assertEqual(self.act("confirm").status_code, 200)
+        second = self.say("再補一張", image=True).get_json()["photo"]
+        self.assertNotEqual(first, second)
+        html = self.get_ok("/clinic/case/1")
+        card = re.search(r'id="summary">.*?</section>', html, re.S).group(0)
+        self.assertIn("一小攤黃色液體", card)
+        self.assertIn(first, card)
+        self.assertNotIn(second, card)
+        self.assertIn(second, html)
+
     def test_phone_panel_is_labelled_as_a_system_log(self):
         html = self.get_ok("/phone/1")
         self.assertIn("系統紀錄（示意，飼主在 LINE 上看不到）", html)
@@ -674,6 +827,65 @@ class ReviseOrderAppTest(AppTest):
     def revise_details(self, html):
         return re.search(r'<details class="revise"([^>]*)>', html)
 
+    def test_reports_keep_their_own_text_when_replies_finish_out_of_order(self):
+        self.reach_in_care()
+
+        def reply_later(_):
+            self.assertEqual(self.say("第二次回報").status_code, 200)
+            return {**REPLY, "change_summary": "先收到的回報"}
+
+        self.use(reply=[reply_later, {**REPLY, "change_summary": "後收到的回報"}])
+        with mock.patch.object(db, "now", return_value=db.now()):
+            self.assertEqual(self.say("第一次回報").status_code, 200)
+
+        def check_quotes():
+            html = self.get_ok("/clinic/queue")
+            self.assertEqual(re.findall(r"<blockquote>(.*?)</blockquote>", html), ["第二次回報", "第一次回報"])
+
+        check_quotes()
+        self.revise()
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+        self.assertEqual(self.client.post(f"/clinic/draft/{plan}/approve",
+                                          data={"final_text": self.plan_body(plan)}).status_code, 200)
+        check_quotes()
+        self.assertIn(flows.STALE_FLAG, self.get_ok("/clinic/queue"))
+
+    def test_clinic_poll_distinguishes_replaced_drafts_without_changing_the_phone(self):
+        def snapshot():
+            return self.client.get("/api/clinic").get_json()
+
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("第一次回報")
+        before, phone = snapshot(), self.state()
+        self.revise()
+        after = snapshot()
+        self.assertNotEqual(before["cases"][0], after["cases"][0])
+        self.assertEqual(self.state(), phone)
+        self.assertNotIn("示範藥B", json.dumps(after, ensure_ascii=False))
+        self.revise({**REVISED_FORM, "med_days": "4"})
+        self.assertNotEqual(after["cases"][0], snapshot()["cases"][0])
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+        self.client.post(f"/clinic/draft/{plan}/approve", data={"final_text": self.plan_body(plan)})
+        final = snapshot()
+        self.assertEqual((before["pending"], final["pending"]), (1, 1))
+        self.assertNotEqual(before["last_pending_id"], final["last_pending_id"])
+        self.assertNotEqual(final["cases"][0]["last"], "—")
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.assertEqual(snapshot()["cases"][0]["last"], "—")
+        self.assertEqual(self.sql("SELECT * FROM draft_sources"), [])
+        self.assertEqual(self.sql("PRAGMA foreign_key_check"), [])
+
+    def test_photo_only_report_needs_a_person_and_shows_the_uploaded_image(self):
+        self.reach_in_care()
+        fake = self.use(photo={"description": "兩個白點"}, reply=REPLY)
+        state = self.say("", image=True).get_json()
+        self.assertIn(state["photo"], self.get_ok("/clinic/queue"))
+        self.assertNotIn("兩個白點", json.dumps(state, ensure_ascii=False))
+        self.assertEqual(fake.kinds(), ["photo"])
+        self.assertEqual(self.sql("SELECT kind, body FROM drafts WHERE status = 'pending'")[0]["kind"], "handoff")
+        self.assertNotIn(REPLY["reply"], self.get_ok("/clinic/queue"))
+
     def test_in_care_case_page_has_the_revise_form(self):
         self.reach_in_care()
         html = self.get_ok("/clinic/case/1")
@@ -694,6 +906,31 @@ class ReviseOrderAppTest(AppTest):
         html = self.get_ok("/clinic/case/2")
         self.assertIn("送出醫囑，產生照護計畫", html)
         self.assertIsNone(self.revise_details(html))
+
+    def test_revision_preview_matches_delivery_when_all_old_reminders_were_sent(self):
+        self.reach_in_care()
+        self.sql_write("UPDATE reminders SET sent_at = due_at")
+        self.revise()
+        html = self.get_ok("/clinic/case/1")
+        preview = re.search(r'<div class="preview-head">(.*?)</div>', html).group(1)
+        plan = self.draft_id(html)
+        self.assertEqual(self.client.post(f"/clinic/draft/{plan}/approve",
+                                          data={"final_text": self.plan_body(plan)}).status_code, 200)
+        self.assertEqual(preview, self.state()["messages"][-1]["text"].split("\n\n")[0])
+        self.assertNotIn("取消", preview)
+
+    def test_clinic_shows_actual_reminder_slots_before_approval(self):
+        self.reach_in_care()
+        self.revise({**REVISED_FORM, "med_times": "1", "med_timing": "睡前"})
+        html = self.get_ok("/clinic/case/1")
+        form = re.search(r'id="order">.*?</section>', html, re.S).group(0)
+        plan = re.search(r'id="plan">.*?</section>', html, re.S).group(0)
+        self.assertIn("「時機」只作文字說明", form)
+        self.assertIn("台北時間 08:00、20:00", form)
+        self.assertIn("睡前", plan)
+        self.assertIn("台北時間 08:00", plan)
+        self.assertNotIn("20:00", plan)
+        self.assertNotIn("睡前", json.dumps(self.state(), ensure_ascii=False))
 
     def test_revision_flow_through_the_routes(self):
         """驗收：走 Flask 路由完成「存新醫囑 → 核可 → 提醒換新」。"""

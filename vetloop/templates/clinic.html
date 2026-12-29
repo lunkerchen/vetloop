@@ -13,7 +13,7 @@
             <td><strong>{{ c.pet_name }}</strong> <span class="muted">{{ c.species }}</span></td>
             <td>{{ c.owner_name }}</td>
             <td><span class="badge s-{{ c.status }}" data-status-for="{{ c.id }}">{{ c.status_label }}</span></td>
-            <td class="muted">{{ c.last }}</td>
+            <td class="muted" data-last-for="{{ c.id }}">{{ c.last }}</td>
             <td class="actions">
               <a class="btn small primary" href="{{ url_for('clinic_case', case_id=c.id) }}">開啟案例</a>
               <a class="btn small" href="{{ url_for('phone', case_id=c.id) }}" target="_blank" rel="noopener">飼主手機</a>

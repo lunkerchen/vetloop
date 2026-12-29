@@ -4,7 +4,7 @@
 {% macro med_row(m) %}
 <div class="med-row">
   <label class="f-name">藥名<input name="med_name" value="{{ m.name }}" maxlength="200" autocomplete="off"></label>
-  <label class="f-times">每日次數<select name="med_times">{% for n in (1, 2, 3) %}<option value="{{ n }}" {{ 'selected' if m.times_per_day == n }}>{{ n }} 次</option>{% endfor %}</select></label>
+  <label class="f-times">每日次數<select name="med_times">{% for n in reminder_slots %}<option value="{{ n }}" {{ 'selected' if m.times_per_day == n }}>{{ n }} 次</option>{% endfor %}</select></label>
   <label class="f-timing">時機<input name="med_timing" value="{{ m.timing }}" maxlength="200" placeholder="例如：飯後" autocomplete="off"></label>
   <label class="f-days">天數<input type="number" name="med_days" min="1" max="60" value="{{ m.days }}"></label>
   <button type="button" class="icon-btn" data-remove title="移除這筆用藥" aria-label="移除這筆用藥">×</button>
@@ -13,6 +13,7 @@
 {% macro order_form(o, label, extra) %}
   <form action="{{ url_for('post_order', case_id=case.id) }}" method="post" data-async data-busy="AI 產生照護計畫中…">
     <h3 class="f-title">用藥</h3>
+    <p class="hint">示範計畫至少需一筆用藥。提醒依每日次數固定排程，「時機」只作文字說明。核可前請核對下方計畫的提醒時間。</p>
     <div id="meds">
       {% for m in (o.meds if o else [{'name': '', 'times_per_day': 2, 'timing': '', 'days': 5}]) %}{{ med_row(m) }}{% endfor %}
     </div>
@@ -39,7 +40,7 @@
 {% endmacro %}
 {% block title %}{{ case.pet_name }}的案例{% endblock %}
 {% block main %}
-<div id="case-page" data-case-id="{{ case.id }}" data-sig="{{ state.sig }}">
+<div id="case-page" data-case-id="{{ case.id }}" data-sig="{{ clinic_sig }}">
 <div class="page-head">
   <a class="back" href="{{ url_for('clinic') }}">← 案例列表</a>
   <h1>{{ case.pet_name }}<span class="muted">（{{ case.species }}）</span></h1>
@@ -62,10 +63,10 @@
     <h3>飼主原話</h3>
     {% for q in summary.owner_quotes %}<blockquote>{{ q }}</blockquote>{% endfor %}
     {% endif %}
-    {% if state.photo or summary.photo_desc %}
+    {% if summary.photo_url or summary.photo_desc %}
     <h3>照片</h3>
     <figure class="photo">
-      {% if state.photo %}<img src="{{ state.photo }}" alt="飼主上傳的照片">{% endif %}
+      {% if summary.photo_url %}<img src="{{ summary.photo_url }}" alt="飼主確認問診時的照片">{% endif %}
       <figcaption><span class="tag-ai">AI 描述</span> {{ summary.photo_desc or '（AI 沒有產生描述）' }}</figcaption>
     </figure>
     {% endif %}
@@ -87,14 +88,14 @@
     {% if case.status in ('submitted', 'ordered') %}
     {{ order_form(order, '重新產生照護計畫' if case.status == 'ordered' else '送出醫囑，產生照護計畫', '') }}
     {% elif case.status == 'in_care' %}
-    {% if order %}{{ order_view(order) }}{% endif %}
+    {% if order %}{{ order_view(order, reminder_slots) }}{% endif %}
     {# 照護中修改醫囑：核可新計畫前，提醒照舊醫囑送；有待核可的新版時預設展開 #}
     <details class="revise" {{ 'open' if revision }}>
       <summary>修改醫囑{{ '（新版待核可）' if revision }}</summary>
       {{ order_form(revision or order, '產生新的照護計畫', '核可後，還沒送出的提醒會取消，改照新醫囑重新排程；已送出的提醒不受影響。') }}
     </details>
     {% elif order %}
-    {{ order_view(order) }}
+    {{ order_view(order, reminder_slots) }}
     {% else %}
     <p class="empty">飼主還沒送出問診，暫時不能開醫囑。</p>
     {% endif %}
@@ -109,7 +110,7 @@
     <div class="compare">
       <div class="pane">
         <h3>醫囑原文<span class="muted">{{ vet }}填寫</span></h3>
-        {{ order_view(plan.order) }}
+        {{ order_view(plan.order, reminder_slots) }}
       </div>
       <div class="pane edit">
         <h3>AI 照護計畫草稿{% if plan.status == 'pending' %}<span class="muted">要修改請改左邊的醫囑，重新產生</span>{% endif %}</h3>
@@ -118,7 +119,7 @@
         <form action="{{ url_for('approve', draft_id=plan.id) }}" method="post" data-async data-busy="送出中…"
               {% if plan.flags %}data-confirm="護欄有 {{ plan.flags|length }} 項提醒，確定仍要核可並送出？"{% endif %}>
           <div class="msg-preview">
-            <div class="preview-head">{{ ('這是' ~ vet ~ '更新後的醫囑。之前排好、還沒送出的提醒已取消，之後照這份醫囑提醒您。') if case.status == 'in_care' else ('這是' ~ vet ~ '的醫囑') }}</div>
+            <div class="preview-head">{{ plan_header }}</div>
             <textarea name="final_text" id="final-text" rows="{{ [plan.body.count('\n') + 3, 7]|max }}" readonly required>{{ plan.body }}</textarea>
             <div class="preview-foot" id="disclaimer">{{ disclaimer }}</div>
           </div>

@@ -12,8 +12,9 @@
   let sending = false;  // 有 POST 在等 LLM：暫停輪詢，免得跟本地泡泡重複
   let pending = null;   // {text, image}：先畫上去的飼主泡泡
   let attached = null;  // 選好、還沒送的照片 File
+  let attachmentVersion = 0;
   let lastSig = '';
-  let epoch = 0;        // 每次送出加 1：送出前就發出去的輪詢，回來時資料已過期，要丟掉
+  let pollId = 0, appliedPoll = 0; // 慢回來的舊輪詢不能蓋掉較新的結果或本頁的送出
   let stick = true;     // 內容變長（例如照片載入）時是否維持捲在最底
   let firstRender = true;
   let toastTimer = 0;
@@ -161,10 +162,12 @@
 
   async function poll() {
     if (sending) return;
-    const mine = epoch;
+    const mine = ++pollId;
     try {
       const next = await api(`/api/case/${caseId}`);
-      if (!sending && mine === epoch) update(next);
+      if (mine <= appliedPoll) return;
+      appliedPoll = mine;
+      update(next);
     } catch { /* 下一輪再試 */ }
   }
 
@@ -176,8 +179,9 @@
 
   // 先把飼主泡泡畫上去並顯示「輸入中…」，等後端（同步呼叫 LLM）回來再換成真資料
   async function run(pendingMsg, request, onError) {
+    toast.hidden = true;
     setBusy(true);
-    epoch++;
+    appliedPoll = pollId;
     pending = pendingMsg;
     lastSig = '';
     renderChat();
@@ -185,24 +189,26 @@
     try {
       next = await request();
     } catch (e) {
-      showToast(e.name === 'TimeoutError' ? '等太久了，請稍後再看看對話是否已更新' : e.message);
+      showToast(e.name === 'TimeoutError' ? '等太久了，請稍後再看看對話是否已更新'
+        : e instanceof TypeError ? '連線中斷，請確認對話是否已更新再重試。' : e.message);
       onError?.();
     }
     pending = null;
     lastSig = '';
-    epoch++;
     setBusy(false);
     if (next) update(next); else renderChat();
     if (!input.disabled) input.focus();
   }
 
   function setAttachment(file) {
+    attachmentVersion++;
+    const thumb = $('attach-thumb');
+    if (attached) URL.revokeObjectURL(thumb.src);
     attached = file;
     $('attach-chip').hidden = !file;
-    if (file) {
-      $('attach-thumb').src = URL.createObjectURL(file);
-      $('attach-name').textContent = file.name;
-    }
+    if (file) thumb.src = URL.createObjectURL(file);
+    else thumb.removeAttribute('src');
+    $('attach-name').textContent = file?.name || '';
   }
 
   async function send(file = attached) {
@@ -244,12 +250,16 @@
   // 錄影用：不用從檔案選，直接把示範照片放進附件，再按送出
   demoBtn.addEventListener('click', async () => {
     if (sending) return;
+    const version = ++attachmentVersion;
     try {
       const res = await fetch('/static/demo/vomit.png', { signal: AbortSignal.timeout(5000) });
       if (!res.ok) throw new Error();
-      setAttachment(new File([await res.blob()], 'vomit.png', { type: 'image/png' }));
+      const blob = await res.blob();
+      if (version !== attachmentVersion || sending) return;
+      toast.hidden = true;
+      setAttachment(new File([blob], 'vomit.png', { type: 'image/png' }));
     } catch {
-      showToast('讀不到示範照片');
+      if (version === attachmentVersion) showToast('讀不到示範照片');
     }
   });
 
