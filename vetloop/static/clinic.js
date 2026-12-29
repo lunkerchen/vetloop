@@ -13,8 +13,9 @@
 
   async function request(url, opts = {}, timeout = 5000) {
     const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeout) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `發生錯誤（${res.status}）`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `發生錯誤（${res.status}）`);
+    if (!data) throw new Error('回應不完整，請先確認最新狀態。');
     return data;
   }
 
@@ -186,6 +187,9 @@
 
   async function refreshClinic() {
     const s = await request('/api/clinic');
+    if (!Number.isInteger(s.pending) || !Number.isInteger(s.last_pending_id) || !Array.isArray(s.cases)) {
+      throw new Error('未收到完整案例狀態');
+    }
     setPending(s.pending);
     if (queuePage && (String(s.pending) !== queuePage.dataset.count ||
         String(s.last_pending_id) !== queuePage.dataset.lastId)) pill.hidden = false;
@@ -206,7 +210,6 @@
     const box = $('#alerts'), listEl = $('#alert-list'), count = $('#alert-count');
     const baseTitle = document.title;
     let alertSig = null;
-    let seenVersion = 0;
 
     function alertItem(a) {
       const item = el('div', `alert-item${a.seen ? '' : ' new'}`);
@@ -220,9 +223,11 @@
         ok.addEventListener('click', async () => {
           ok.disabled = true;
           try {
+            const before = alertSig;
             const data = await request(`/api/alerts/${a.id}/seen`, { method: 'POST' });
-            seenVersion++;
-            renderAlerts(data);
+            // 已讀回應若比新通知晚到，重新取得最新清單，不能蓋掉畫面上的新通知。
+            if (before === alertSig) renderAlerts(data);
+            else await refreshAlerts();
           } catch {
             ok.disabled = false;
             ok.textContent = '標記失敗，重試';
@@ -235,6 +240,7 @@
     }
 
     function renderAlerts(data) {
+      if (!Number.isInteger(data.unseen) || !Array.isArray(data.alerts)) throw new Error('未收到完整通知');
       const sig = JSON.stringify(data.alerts.map((a) => [a.id, a.seen]));
       if (sig === alertSig) return;
       alertSig = sig;
@@ -249,9 +255,9 @@
 
     renderAlerts(JSON.parse($('#boot').textContent));
     refreshAlerts = async () => {
-      const version = seenVersion;
+      const before = alertSig;
       const data = await request('/api/alerts');
-      if (version === seenVersion) renderAlerts(data);
+      if (before === alertSig) renderAlerts(data);
     };
   }
 

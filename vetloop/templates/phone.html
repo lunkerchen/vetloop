@@ -22,8 +22,8 @@
           <div class="clinic-sub">{{ case.owner_name }} · {{ case.pet_name }}（{{ case.species }}）</div>
         </div>
       </header>
+      <div id="sync-status" role="status">正在同步對話…</div>
       <div class="chat" id="chat" aria-live="polite">
-        <div class="day-pill">今天</div>
         <div id="messages"></div>
         <div class="row ai" id="typing" hidden>
           <div class="who">AI 問診助理</div>

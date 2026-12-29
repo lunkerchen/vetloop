@@ -4,6 +4,7 @@
   const caseId = app.dataset.caseId;
   const $ = (id) => document.getElementById(id);
   const chat = $('chat'), list = $('messages'), typing = $('typing'), toast = $('toast');
+  const sync = $('sync-status');
   const input = $('text'), sendBtn = $('send'), fileInput = $('file'), demoBtn = $('demo-photo');
   const POLL_MS = 1500;
   const POST_TIMEOUT_MS = 240000; // 後端同步呼叫 LLM，最壞情況照片加抽欄位各重試一次；POST 不自動重送，免得訊息重複
@@ -30,8 +31,15 @@
 
   async function api(url, opts = {}, timeout = 5000) {
     const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeout) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `發生錯誤（${res.status}）`);
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(data?.error || `發生錯誤（${res.status}）`);
+    // 收到成功狀態碼時，回應本文仍可能中途斷線。確認可顯示才替換舊對話、清除原稿。
+    if (data?.case?.id !== Number(caseId) || !data.case.gen ||
+        !['messages', 'fields', 'reminders', 'notes'].every(k => Array.isArray(data[k])) ||
+        !data.messages.every(m => Array.isArray(m?.actions) && m.actions.every(a => a?.action)) ||
+        !data.fields.every(f => f?.key) || !data.reminders.every(r => r?.id)) {
+      throw new Error('回應不完整，請先確認對話是否更新，再試一次。');
+    }
     return data;
   }
 
@@ -124,7 +132,13 @@
       + '#' + (pending ? pending.text + (pending.image ? '+img' : '') : '') + sending;
     if (sig === lastSig) return;
     lastSig = sig;
-    const rows = state.messages.map(bubble);
+    const rows = [];
+    let date;
+    for (const m of state.messages) {
+      if (m.date && m.date !== date) rows.push(el('div', 'day-pill', m.date));
+      date = m.date;
+      rows.push(bubble(m));
+    }
     if (pending) {
       const b = el('div', 'bubble');
       if (pending.image) { const img = el('img', 'photo'); img.src = pending.image; b.append(img); }
@@ -151,7 +165,7 @@
     const required = state.fields.filter((f) => f.required);
     const done = required.filter((f) => f.value).length;
     $('count').textContent = `${done} / ${required.length}`;
-    $('bar-fill').style.width = `${(done / Math.max(required.length, 1)) * 100}%`;
+    $('bar-fill').style.transform = `scaleX(${done / Math.max(required.length, 1)})`;
     $('phase').textContent = state.case.status_label;
     $('fields').replaceChildren(...state.fields.map((f) => {
       const li = el('li', f.value ? 'done' : '');
@@ -169,6 +183,7 @@
   }
 
   function update(next) {
+    sync.hidden = true;
     state = next;
     if (!input.value && !attached) composerGen = next.case.gen;
     renderPanel();
@@ -183,7 +198,13 @@
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
       update(next);
-    } catch { /* 下一輪再試 */ }
+    } catch {
+      if (mine <= appliedPoll) return;
+      appliedPoll = mine;
+      const message = state ? '對話未同步，正在重新連線…' : '無法載入對話，正在重新連線…';
+      if (sync.textContent !== message) sync.textContent = message;
+      sync.hidden = false;
+    }
   }
 
   // ---- 送出 ----

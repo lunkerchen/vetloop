@@ -55,9 +55,13 @@
 }
 .clinic-name { font-size: 20px; font-weight: 700; line-height: 1.25; }
 .clinic-sub { font-size: 14px; opacity: .9; }
+#sync-status {
+  flex: none; padding: 6px 12px; text-align: center; font-size: 14px;
+  background: var(--amber-soft); color: var(--amber);
+}
 
 .chat { flex: 1; overflow-y: auto; padding: 16px 14px 12px; background: #E8EDF2; }
-.day-pill { width: max-content; margin: 0 auto 14px; padding: 2px 14px; border-radius: 999px; background: rgba(27, 31, 36, .22); color: #fff; font-size: 13px; }
+.day-pill { margin: 0 auto 14px; text-align: center; color: #475467; font-size: 14px; }
 .row { display: flex; flex-direction: column; align-items: flex-start; margin-bottom: 14px; }
 .row.owner { align-items: flex-end; }
 .who { margin: 0 0 3px 6px; color: #5a6472; font-size: 13px; }
@@ -70,8 +74,7 @@
   overflow-wrap: anywhere; box-shadow: 0 1px 2px rgba(16, 24, 40, .08);
 }
 .row.owner .bubble { background: #BDEBAA; border-bottom-right-radius: 6px; }
-.row.ai .bubble { border-bottom-left-radius: 6px; }
-.row.vet .bubble { border-left: 5px solid var(--red); border-bottom-left-radius: 6px; }
+.row.ai .bubble, .row.vet .bubble { border-bottom-left-radius: 6px; }
 .row.system .bubble { background: #F3F4F6; color: #475467; font-size: 15px; border-bottom-left-radius: 6px; }
 .text > div { white-space: pre-wrap; }
 .text .note { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #D0D5DD; color: #55606e; font-size: 14px; line-height: 1.5; }
@@ -126,11 +129,14 @@
   grid-column: 3; justify-self: start; width: min(440px, 100%); margin-top: 8px; padding: 26px 28px 28px;
   border: 1.5px solid var(--line); border-radius: 22px; background: #fff; box-shadow: 0 12px 30px rgba(16, 24, 40, .06);
 }
-.panel-head { display: flex; align-items: baseline; justify-content: space-between; }
-.panel-head h2 { font-size: 26px; }
-.count { color: var(--muted); font-weight: 700; }
+.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.panel-head h2 { font-size: clamp(20px, 5vw, 26px); text-wrap: balance; }
+.count { color: var(--muted); font-weight: 700; white-space: nowrap; }
 .bar { height: 8px; margin: 12px 0 10px; border-radius: 99px; background: var(--line); overflow: hidden; }
-.bar div { height: 100%; width: 0; border-radius: 99px; background: var(--green); transition: width .4s ease; }
+.bar div {
+  height: 100%; border-radius: 99px; background: var(--green);
+  transform: scaleX(0); transform-origin: left; transition: transform .4s ease-out;
+}
 .phase { color: var(--muted); font-size: 16px; }
 .phase strong { color: var(--ink); }
 .fields { list-style: none; margin: 14px 0 0; padding: 0; }

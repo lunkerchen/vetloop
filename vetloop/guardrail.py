@@ -91,9 +91,14 @@ def med_change(text: str, med_names=()) -> list[str]:
 
     med_names 是這個案例醫囑裡的藥名，比對前先換成「藥」，「停掉示範藥A」才會被當成「停掉藥」。
     """
+    names = {_norm(n) for n in med_names if n and n.strip()}
     text = unicodedata.normalize("NFKC", text or "")
-    for name in sorted({unicodedata.normalize("NFKC", n) for n in med_names if n}, key=len, reverse=True):
-        text = text.replace(name, "藥")
+    for name in sorted(names, key=lambda n: (-len(n), n)):
+        # 僅比對藥名時容許空白，保留其他分句間隔，避免上一句的「自行」影響下一句。
+        pattern = r"[^\S\r\n]*".join(map(re.escape, name))
+        text = re.sub(pattern, "藥", text, flags=re.I)
+    if names:
+        text = re.sub(r"(?<=[停掉止用給餵吃服換成])[^\S\r\n]+藥", "藥", text)
     text = _SELF.sub("\0", text)
     hits = []
     for m in _MED_CHANGE.finditer(text):

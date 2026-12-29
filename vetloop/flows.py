@@ -6,6 +6,7 @@ LLM 呼叫前先 commit，免得拿著寫入鎖等 LLM。
 """
 import json
 import os
+import re
 from datetime import datetime, time, timedelta
 
 from . import db, guardrail, llm
@@ -60,6 +61,7 @@ REPLY_SYSTEM = _RULES + """
 - confidence：0 到 1。"""
 STEPS_SYSTEM = _RULES + """
 任務：把獸醫醫囑中「用藥以外」的項目（order：飲食、回診、觀察重點、補充）改寫成飼主看得懂的照護步驟，每步一句話。
+依上述順序，每個有內容的項目各寫一步，略過空白項目。飲食天數照原數字保留。回診天數大於 0 時單獨寫「N 天後回診」，0 時不列回診。
 用藥已經由系統照醫囑原文列出，你不要提到任何藥物、劑量或用藥次數；醫囑沒寫的事不要補。"""
 
 
@@ -205,14 +207,21 @@ def _question(fields, case) -> str:
     return "".join(sentences)
 
 
-def _merge(fields, new) -> int:
-    """新值蓋舊值，null 不蓋。回傳這次抽到幾個欄位。"""
-    count = 0
+def _merge(fields, new, text) -> tuple[int, bool]:
+    """只接受本則飼主原話中的片段，回傳採用的欄位數與是否有未核對的新值。"""
+    count, rejected = 0, False
     for key, value in (new.items() if isinstance(new, dict) else ()):
-        if key in FIELD_LABELS and isinstance(value, str) and value.strip():
-            fields[key] = value.strip()[:200]
+        if key not in FIELD_LABELS or not isinstance(value, str):
+            continue
+        value = value.strip()
+        if value and len(value) <= 200 and value in text:
+            fields[key] = value
             count += 1
-    return count
+        elif value and value != fields.get(key):
+            # 可能是更正，不能沿用先前的值。原始訊息仍保留在對話內。
+            fields.pop(key, None)
+            rejected = True
+    return count, rejected
 
 
 def _owner_texts(conn, case_id) -> list[str]:
@@ -280,12 +289,15 @@ def owner_message(conn, case_id, text, image_path=None):
             result = _ask(conn, case, PHOTO_SYSTEM, "請描述這張照片。", PHOTO_SCHEMA, image_path=image_path)
             desc = (result or {}).get("description")
             # 沒過護欄（或 LLM 失敗）就清成 NULL，不能讓舊照片的描述掛在新照片上。
-            # 等 LLM 的時候案例若已經換了狀態就不寫回，以免蓋掉別人剛處理的結果
+            # 問診與待確認之間可以來回補答。已送出問診或換了照片就不回寫。
             latest = _latest_photo(conn, case_id)
-            if latest and latest["id"] == message_id:
-                conn.execute("UPDATE cases SET photo_desc = ? WHERE id = ? AND status = ?",
-                             (desc.strip() if _passes(desc) else None, case_id, case["status"]))
+            before = case["status"]
             case = _case(conn, case_id)
+            intake = ("intake", "awaiting_confirm")
+            if latest and latest["id"] == message_id and (
+                    before == case["status"] or (before in intake and case["status"] in intake)):
+                conn.execute("UPDATE cases SET photo_desc = ? WHERE id = ?",
+                             (desc.strip() if _passes(desc) else None, case_id))
 
         status = case["status"]
         if status in ("intake", "awaiting_confirm"):
@@ -309,31 +321,41 @@ def _intake(conn, case, text):
     fields = _fields(case)
     has_replied = conn.execute(
         "SELECT 1 FROM messages WHERE case_id = ? AND sender = 'ai'", (case_id,)).fetchone()
-    user = _j({"pet": f"{case['pet_name']}（{case['species']}）", "labels": FIELD_LABELS,
-               "known": fields, "message": text})
-    result = _ask(conn, case, EXTRACT_SYSTEM, user, EXTRACT_SCHEMA)
 
-    def handoff():
-        _say(conn, case_id, "system", "我請醫院人員回覆您，請稍候。")
-        return _handoff(conn, case_id, text)
-
-    if result is None:
-        return handoff()
-    if _merge(fields, result.get("fields")) == 0 and _confidence(result) < CONFIDENCE_MIN:
-        return handoff()
-    complete = not _missing(fields)
+    needs_help = False
+    # 欄位已齊卻退回問診，代表上次補充尚未核對。單傳照片不能恢復舊確認。
+    clarifying = status_before == "intake" and not _missing(fields)
+    if text:  # 只附圖就沿用既有欄位，繼續固定追問或確認。
+        user = _j({"pet": f"{case['pet_name']}（{case['species']}）", "labels": FIELD_LABELS,
+                   "known": fields, "message": text})
+        result = _ask(conn, case, EXTRACT_SYSTEM, user, EXTRACT_SCHEMA) or {}
+        count, rejected = _merge(fields, result.get("fields"), text)
+        clarifying = clarifying and not count
+        unreadable = not count and _confidence(result) < CONFIDENCE_MIN
+        if unreadable:
+            # 失敗的更正若點名了欄位，回答別題不能讓這一欄的舊值恢復為已確認。
+            for key, label in FIELD_LABELS.items():
+                if label in text:
+                    fields.pop(key, None)
+        needs_help = unreadable or (rejected and status_before == "awaiting_confirm")
+    complete = not needs_help and not clarifying and not _missing(fields)
     # 等 LLM 的時候案例可能已被推進（例如飼主按了確認，或另一則訊息先處理完）：
     # 狀態和欄位都還是呼叫前的樣子才寫回，否則不送問句，交給人員
     changed = conn.execute(
         "UPDATE cases SET fields = ?, status = ? WHERE id = ? AND status = ? AND fields IS ?",
-        (_j(fields), "awaiting_confirm" if complete else status_before, case_id, status_before,
+        (_j(fields), "awaiting_confirm" if complete else "intake", case_id, status_before,
          fields_before)).rowcount
-    if changed != 1:
-        return handoff()
+    if changed != 1 or needs_help:
+        response = "我請醫院人員回覆您，請稍候。"
+        if changed and status_before == "awaiting_confirm":
+            question = _question(fields, case) or "請再告訴我需要補充的內容。"
+            response = "這次補充還沒核對，已轉給醫院人員。" + question
+        _say(conn, case_id, "system", response)
+        return _handoff(conn, case_id, text)
     if complete:
         _say(conn, case_id, "ai", _confirm_text(conn, case_id, fields), actions=CONFIRM_ACTIONS)
     else:  # 追問一律用固定問句，AI 不自己寫任何要送給飼主的字
-        question = _question(fields, case)
+        question = _question(fields, case) or "請再告訴我需要補充的內容。"
         _say(conn, case_id, "ai", question if has_replied else FIRST_REPLY + question)
 
 
@@ -456,6 +478,8 @@ def _confirm(conn, case):
     timeline = result.get("timeline")
     if _passes(timeline):
         summary["timeline"] = timeline.strip()
+    else:
+        summary["fallback"] = True
     quotes = [q for q in _clean_list(result.get("owner_quotes")) if any(q in text for text in owner_messages)]
     summary["owner_quotes"] = quotes[:3]
     summary["open_questions"] = _clean_list(result.get("open_questions"))[:3]
@@ -492,13 +516,16 @@ def _validate_order(order) -> dict:
     diet = order.get("diet", {"text": "", "days": 0})
     if not isinstance(diet, dict) or any(not isinstance(m, dict) for m in meds):
         raise ValueError("醫囑格式不正確")
+    diet_text = _text(diet.get("text", ""), "飲食")
+    diet_days = _int(diet.get("days", 0), "飲食天數", 0, 60)
+    if diet_days and not diet_text:
+        raise ValueError("已填飲食天數，請補上飲食內容或將天數改為 0")
     return {
         "meds": [{"name": _text(m.get("name"), "藥名", required=True),
                   "times_per_day": _int(m.get("times_per_day"), "每日次數", 1, 3),
                   "timing": _text(m.get("timing", ""), "服藥時機"),
                   "days": _int(m.get("days"), "用藥天數", 1, 60)} for m in meds],
-        "diet": {"text": _text(diet.get("text", ""), "飲食"),
-                 "days": _int(diet.get("days", 0), "飲食天數", 0, 60)},
+        "diet": {"text": diet_text, "days": diet_days},
         "recheck_days": _int(order.get("recheck_days", 0), "回診天數", 0, 60),
         "watch": _text(order.get("watch", ""), "觀察重點"),
         "note": _text(order.get("note", ""), "補充"),
@@ -572,6 +599,34 @@ def save_order(conn, case_id, order, *, expected_version=None) -> int:
         return draft_id
 
 
+# 數字逐個比，區間與並列只有最後一個數字帶單位時，前面的數字也不會漏掉。
+_NUMBER = r"(?:\d+(?:[./:]\d+)*|[零〇一二兩三四五六七八九十百千半]+)"
+_TIME_UNIT = r"(?:星期|禮拜|小時|月|週|周|天|日|分鐘|秒|年)"
+_SCHEDULE = re.compile(
+    r"清晨|早上|上午|中午|下午|傍晚|晚上|晚間|凌晨|半夜|早晚|飯前|飯後|餐前|餐後|睡前|起床後"
+    rf"|每(?:隔|個?{_TIME_UNIT}|晚|餐)?"
+    rf"|{_NUMBER}(?:個?半?(?:{_TIME_UNIT}|次|點|時|分))?半?"
+    rf"(?:個?半?[-–—~至到或、](?=[^,。;!?]*{_NUMBER}))?")
+_VISIT = re.compile(r"回診|回院|複診|復診")
+
+
+def _matches_schedule(steps, originals, recheck_days):
+    # 每一項分開核對，以免把飲食與回診天數寫反，或省略整個步驟。
+    if len(steps) != len(originals):
+        return False
+    for step, original in zip(steps, originals):
+        if step == original:
+            continue
+        if original == f"{recheck_days} 天後回診":
+            if "".join(step.split()).rstrip("。") != f"{recheck_days}天後回診":
+                return False
+        elif len(_VISIT.findall(step)) != len(_VISIT.findall(original)):
+            return False
+        if _SCHEDULE.findall(guardrail._norm(step)) != _SCHEDULE.findall(guardrail._norm(original)):
+            return False
+    return True
+
+
 def _plan_body(conn, case, order):
     # 用藥行照醫囑原文（和提醒同一份資料），AI 只改寫用藥以外的項目
     others, flags = _other_steps(order), []
@@ -582,11 +637,17 @@ def _plan_body(conn, case, order):
         if not (isinstance(steps, list) and steps and all(isinstance(s, str) and s.strip() for s in steps)):
             steps = others
             flags.append("AI 產生失敗，已改用醫囑原文")
-        elif any("藥" in s or any(m["name"] in s for m in order["meds"]) for s in steps):
+        elif any("藥" in s or any(guardrail._norm(m["name"]) in guardrail._norm(s) for m in order["meds"])
+                 for s in steps):
             steps = others  # AI 改寫的部分不能自己講用藥，免得和用藥行、提醒對不上
             flags.append("AI 改寫的部分提到用藥，已改用醫囑原文")
         else:
             steps = [s.strip() for s in steps]
+            if not _matches_schedule(steps, others, order["recheck_days"]):
+                flags.append("AI 改寫的項目或時程與醫囑不符，已改用醫囑原文")
+                discarded = "\n".join(_med_steps(order) + steps)
+                flags.extend(f"已捨棄的草稿：{f}" for f in guardrail.check_plan(discarded, order))
+                steps = others
     else:
         steps = []
     body = "\n".join(f"・{s}" for s in _med_steps(order) + steps)
@@ -731,17 +792,19 @@ def _off_order_meds(conn, case_id, text) -> tuple[list[str], list[str]]:
     row = conn.execute("SELECT status, order_json, revision_json FROM cases WHERE id = ?", (case_id,)).fetchone()
     # 第一份計畫在核可前已寫入 order_json，仍然不能透過追蹤回覆先送出。
     current = _med_names(row["order_json"]) if row["status"] == "in_care" else set()
-    retired = _approved_med_names(conn, case_id) - current
-    pending = _med_names(row["order_json"] if row["status"] == "ordered" else row["revision_json"]) - current
+    current = {guardrail._norm(name) for name in current}
+    retired = {guardrail._norm(n): n for n in sorted(_approved_med_names(conn, case_id))}
+    proposed = _med_names(row["order_json"] if row["status"] == "ordered" else row["revision_json"])
+    pending = {guardrail._norm(n): n for n in sorted(proposed)}
     text, found = guardrail._norm(text), set()
     # 所有藥名由長到短認：認到的就從文字裡拿掉，短名才不會從長名裡比對出來（或被長名遮掉）。
     # 「示範藥A加強錠」不算提到「示範藥A」，反過來也一樣
-    for name in sorted(current | retired | pending, key=lambda n: len(guardrail._norm(n)), reverse=True):
-        key = guardrail._norm(name)
+    for key in sorted(current | retired.keys() | pending.keys(), key=lambda k: (-len(k), k)):
         if key and key in text:
-            found.add(name)
+            if key not in current:
+                found.add(key)
             text = text.replace(key, "\0")
-    return sorted(found & retired), sorted(found & pending)
+    return sorted(retired[k] for k in found & retired.keys()), sorted(pending[k] for k in found & pending.keys())
 
 
 # ---- 提醒 ----

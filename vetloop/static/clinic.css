@@ -85,7 +85,7 @@ tr:last-child td { border-bottom: 0; }
 .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 16px; margin-top: 16px; padding: 14px 18px; border-radius: 12px; background: var(--soft); }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
-blockquote { margin: 0 0 8px; padding: 8px 16px; border-left: 4px solid var(--red); border-radius: 0 8px 8px 0; background: var(--soft); }
+blockquote { margin: 0 0 8px; padding: 8px 16px; border-left: 1px solid var(--muted); border-radius: 0 8px 8px 0; background: var(--soft); }
 .photo { display: flex; gap: 18px; align-items: flex-start; }
 .photo img { width: 180px; max-width: 100%; border-radius: 12px; }
 a.photo { width: fit-content; max-width: 100%; }
@@ -136,7 +136,7 @@ label.block { margin-bottom: 12px; }
 .guardrail ul { margin: 6px 0 0; padding-left: 22px; }
 .guardrail.warn { border: 2px solid var(--red); background: var(--red-soft); color: var(--red-dark); font-weight: 600; }
 .guardrail.ok { border: 1.5px solid #A6DDB9; background: var(--green-soft); color: var(--green-dark); }
-.msg-preview { margin-bottom: 14px; border: 1.5px solid var(--line); border-left: 6px solid var(--red); border-radius: 12px; background: #fff; overflow: hidden; }
+.msg-preview { margin-bottom: 14px; border: 1.5px solid var(--line); border-radius: 12px; background: #fff; overflow: hidden; }
 .preview-head { padding: 10px 16px 0; font-weight: 700; }
 .msg-preview textarea { margin: 0; border: 0; border-radius: 0; box-shadow: none !important; }
 .preview-foot { padding: 10px 16px; border-top: 1px dashed #D0D5DD; color: var(--muted); font-size: 15px; line-height: 1.55; }
@@ -146,6 +146,7 @@ label.block { margin-bottom: 12px; }
 .log { margin: 0; padding: 0; list-style: none; max-height: 560px; overflow-y: auto; }
 .log li { display: grid; grid-template-columns: 70px 1fr 52px; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .log li:last-child { border-bottom: 0; }
+.log .log-date { display: block; text-align: center; border: 0; padding-bottom: 0; }
 .log .who { padding-top: 2px; font-size: 15px; font-weight: 700; color: var(--muted); }
 .log-vet .who { color: var(--red); }
 .log-owner .log-body { color: var(--green-dark); }
@@ -184,6 +185,7 @@ label.block { margin-bottom: 12px; }
   .content { padding: 16px 12px 80px; }
   .card, .pane, .alerts { padding: 16px 14px; }
   .card h2, .alerts-head h2 { font-size: 21px; }
+  .pane.edit h3 .muted { display: block; margin: 4px 0 0; }
   .page-head { gap: 6px 12px; margin-bottom: 16px; }
   .page-head h1 { font-size: 26px; }
   .case-grid, .list-grid, .stack, .two, .compare { gap: 16px; }

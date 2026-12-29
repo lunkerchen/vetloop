@@ -72,7 +72,8 @@ def case_state(conn, case_id) -> dict:
     case = get_case(conn, case_id)
     fields = json.loads(case["fields"] or "{}")
     messages = [{
-        "id": m["id"], "sender": m["sender"], "text": m["text"], "time": _fmt(m["created_at"], "%H:%M"),
+        "id": m["id"], "sender": m["sender"], "text": m["text"],
+        "date": _fmt(m["created_at"], "%Y/%m/%d"), "time": _fmt(m["created_at"], "%H:%M"),
         "image": url_for("uploads", name=m["image"]) if m["image"] else None,
         "actions": json.loads(m["actions"] or "[]"),
     } for m in conn.execute("SELECT * FROM messages WHERE case_id = ? ORDER BY id", (case_id,))]
@@ -302,7 +303,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.get("/api/case/<int:case_id>")
     def api_case(case_id):
-        return jsonify(case_state(get_db(), case_id))
+        conn = get_db()
+        with conn:
+            conn.execute("BEGIN")  # 案例世代、對話和提醒必須來自同一個快照
+            return jsonify(case_state(conn, case_id))
 
     @app.post("/api/case/<int:case_id>/message")
     def post_message(case_id):
@@ -320,7 +324,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             if _new_message(conn, get_case(conn, case_id), text, ext, data):
                 path = _save_image(ext, data) if image else None
                 flows.owner_message(conn, case_id, text, str(path) if path else None)
-        return jsonify(case_state(conn, case_id))
+        return api_case(case_id)
 
     @app.post("/api/case/<int:case_id>/action")
     def post_action(case_id):
@@ -328,7 +332,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
         flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"), prompt_id=data.get("prompt_id"))
-        return jsonify(case_state(conn, case_id))
+        return api_case(case_id)
 
     @app.get("/uploads/<name>")
     def uploads(name):
@@ -426,10 +430,13 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.post("/clinic/reset")
     def reset():
-        db.reset_demo(get_db())
-        for f in current_app.config["UPLOAD_DIR"].glob("*"):
-            if UPLOAD_NAME.match(f.name):
-                f.unlink(missing_ok=True)
+        conn = get_db()
+        # 上傳也先拿寫入鎖。重設提交後只清理舊檔，避免刪到下一輪剛上傳的照片。
+        conn.execute("BEGIN IMMEDIATE")
+        old_files = [f for f in current_app.config["UPLOAD_DIR"].glob("*") if UPLOAD_NAME.fullmatch(f.name)]
+        db.reset_demo(conn)
+        for f in old_files:
+            f.unlink(missing_ok=True)
         return _ok(url_for("clinic"))
 
     @app.get("/clinic/queue")

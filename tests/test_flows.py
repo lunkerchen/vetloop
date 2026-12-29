@@ -256,6 +256,21 @@ class GuardrailTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(guardrail.med_change(text, names), [])
 
+    def test_med_change_matches_the_same_normalized_name_as_approval(self):
+        names = {"Test A"}
+        for text in ("請先停掉testa", "請先停掉 ＴＥＳＴ Ａ", "換成TestA"):
+            with self.subTest(text=text):
+                self.assertTrue(guardrail.med_change(text, names))
+        self.assertFalse(guardrail.med_change("不要自行停掉 tEsT A", names))
+        self.assertFalse(guardrail.med_change("請依原醫囑繼續給 Test A", names))
+
+    def test_medication_name_matching_preserves_spaces_between_clauses(self):
+        for name in ("示範藥A", "試用 A"):
+            with self.subTest(name=name):
+                text = "請不要自行處理傷口 先停掉" + name.replace(" ", "").lower()
+                self.assertIn("先停掉藥", guardrail.med_change(text, [name]))
+                self.assertFalse(guardrail.med_change("請不要自行停掉 " + name, [name]))
+
 
 # ---------------------------------------------------------------- llm.ask（用假執行檔）
 
@@ -486,6 +501,92 @@ class EmergencyTest(FlowTest):
 class IntakeTest(FlowTest):
     MATERIAL_A = MATERIAL_A
 
+    def test_only_owner_words_update_fields_and_count_toward_confirmation(self):
+        self.use(extract=[extract({**FULL_FIELDS, "chief": "疑似腸胃炎"}),
+                          extract({"chief": "麻糬一直吐", "onset": "早上", "frequency": "吐了三次"})])
+        flows.owner_message(self.conn, 1, "早上")
+        self.assertEqual(json.loads(self.case()["fields"]), {})
+        flows.owner_message(self.conn, 1, "麻糬一直吐")
+        self.assertEqual(json.loads(self.case()["fields"]), {"chief": "麻糬一直吐"})
+        self.assertEqual(self.case()["status"], "intake")
+        self.assertIn("從什麼時候開始", self.ai_texts()[-1])
+
+    def test_photo_without_text_continues_intake_without_extracting_empty_text(self):
+        self.use(photo={"description": "一個白點"}, extract=extract({}, 0.1))
+        flows.owner_message(self.conn, 1, "", image_path="photo.png")
+        self.assertEqual(self.drafts(), [])
+        self.assertIn(flows.QUESTIONS["chief"].format(pet="麻糬"), self.ai_texts()[-1])
+        self.set_status("awaiting_confirm")
+        flows.owner_message(self.conn, 1, "  ", image_path="another.png")
+        self.assertEqual(self.drafts(), [])
+        self.assertIn("已收到 2 張", self.ai_texts()[-1])
+        self.assertEqual(self.fake.kinds(), ["photo", "photo"])
+
+    def test_after_unreadable_correction_photos_cannot_confirm_the_old_values(self):
+        for failure in (llm.LLMError("timeout"), extract({}, 0.2)):
+            with self.subTest(failure=failure):
+                self.set_status("awaiting_confirm")
+                self.use(photo={"description": "一個白點"},
+                         extract=[failure, extract({}), extract({"frequency": "五次"})])
+                flows.owner_message(self.conn, 1, "剛剛說錯了，要更正")
+                flows.owner_message(self.conn, 1, "", image_path="new.png")
+                self.assertEqual(self.case()["status"], "intake")
+                self.assertIn("再告訴我", self.messages()[-1]["text"])
+                with self.assertRaises(ValueError):
+                    flows.owner_action(self.conn, 1, "confirm")
+                flows.owner_message(self.conn, 1, "嗯")
+                self.assertEqual(self.case()["status"], "intake")
+                flows.owner_message(self.conn, 1, "更正，五次")
+                self.assertEqual(self.case()["status"], "awaiting_confirm")
+                self.assertEqual(json.loads(self.case()["fields"])["frequency"], "五次")
+
+    def test_repeating_an_original_value_can_resolve_an_unreadable_update(self):
+        self.set_status("awaiting_confirm")
+        self.use(extract=[llm.LLMError("timeout"), extract({"frequency": "吐了三次"})])
+        flows.owner_message(self.conn, 1, "好的")
+        self.assertEqual(self.case()["status"], "intake")
+        flows.owner_message(self.conn, 1, "吐了三次")
+        self.assertEqual(self.case()["status"], "awaiting_confirm")
+        self.assertEqual(json.loads(self.messages("ai")[-1]["actions"]), flows.CONFIRM_ACTIONS)
+
+    def test_failed_correction_with_a_named_field_needs_that_answer_not_another_one(self):
+        self.set_status("awaiting_confirm")
+        self.use(extract=[llm.LLMError("timeout"), extract({"energy": "精神變差了"}),
+                          extract({"frequency": "五次"})], photo={"description": "一個白點"})
+        flows.owner_message(self.conn, 1, "次數改成五次")
+        flows.owner_message(self.conn, 1, "", image_path="new.png")
+        self.assertEqual(self.case()["status"], "intake")
+        flows.owner_message(self.conn, 1, "精神變差了")
+        self.assertEqual(self.case()["status"], "intake")
+        self.assertIn("一天大概幾次", self.ai_texts()[-1])
+        flows.owner_message(self.conn, 1, "五次")
+        self.assertEqual(self.case()["status"], "awaiting_confirm")
+        self.assertEqual(json.loads(self.case()["fields"])["frequency"], "五次")
+
+    def test_each_failed_correction_keeps_its_own_named_field_open(self):
+        self.set_status("awaiting_confirm")
+        self.use(extract=[llm.LLMError("timeout"), llm.LLMError("timeout"),
+                          extract({"frequency": "五次"}), extract({"energy": "很差"})])
+        for text in ("次數改成五次", "精神改成很差", "五次"):
+            flows.owner_message(self.conn, 1, text)
+        self.assertEqual(self.case()["status"], "intake")
+        self.assertNotIn("energy", json.loads(self.case()["fields"]))
+        self.assertIn("精神", self.ai_texts()[-1])
+        self.assertEqual(len(self.drafts("handoff")), 2)
+        flows.owner_message(self.conn, 1, "很差")
+        self.assertEqual(self.case()["status"], "awaiting_confirm")
+        fields = json.loads(self.case()["fields"])
+        self.assertEqual((fields["frequency"], fields["energy"]), ("五次", "很差"))
+
+    def test_last_answer_cannot_silently_confirm_an_earlier_disputed_value(self):
+        self.set_status("intake", fields={k: v for k, v in FULL_FIELDS.items() if k != "medication"})
+        self.use(extract=extract({"frequency": "一天五次", "medication": "沒有吃藥"}))
+        flows.owner_message(self.conn, 1, "改成五次，沒有吃藥")
+        self.assertEqual(self.case()["status"], "intake")
+        self.assertEqual(json.loads(self.case()["fields"])["medication"], "沒有吃藥")
+        self.assertNotIn("frequency", json.loads(self.case()["fields"]))
+        self.assertIn("一天大概幾次", self.ai_texts()[-1])
+
     def ai_texts(self):
         return [m["text"] for m in self.messages("ai")]
 
@@ -535,7 +636,7 @@ class IntakeTest(FlowTest):
             extract({"excretion": "排便正常", "medication": "沒有吃藥"}),
         ])
         asked = []
-        for text in MATERIAL_A:
+        for text in ("昨天晚上一直在吐", "吐了三次，不太想吃", "精神還好，沒換飼料", MATERIAL_A[3]):
             flows.owner_message(self.conn, 1, text)
             asked.append(self.messages("ai")[-1]["text"])
         self.assertEqual(asked[0], "收到，我幫您整理給醫院。想先確認：一天大概幾次？")
@@ -752,6 +853,93 @@ class ConfirmTest(FlowTest):
 
 
 class OrderTest(FlowTest):
+    def test_schedule_words_cannot_change_with_the_same_numbers(self):
+        self.set_status("submitted")
+        for before, after in (("早上 8 點到晚上 8 點", "早上 8 點到 8 點"), ("上午 8 點", "下午 8 點"),
+                              ("每天一次", "每週一次"), ("飯前", "飯後"), ("睡前", "起床後"),
+                              ("晚上 8 點", "早上 8 點"), ("每 2 天", "2 天"),
+                              ("每個星期一次", "每個月一次"), ("每個禮拜兩次", "每個小時兩次")):
+            with self.subTest(before=before, after=after):
+                order = {**ORDER, "watch": f"{before}記錄食慾"}
+                self.use(steps={"steps": [*STEPS["steps"][:2], f"{after}記錄食慾"]})
+                draft = flows.save_order(self.conn, 1, order)
+                self.assertIn(order["watch"], self.body(draft))
+                self.assertIn("已改用醫囑原文", self.drafts("plan")[0]["flags"])
+
+    def test_time_ranges_and_common_units_are_checked_per_step(self):
+        self.set_status("submitted")
+        for before, after in (("每 3 個小時", "每 4 個小時"), ("2 個星期", "3 個星期"),
+                              ("每 3 個半小時", "每 4 個半小時"), ("2 天半", "2 天"),
+                              ("1 個至 3 個星期", "2 個至 3 個星期"),
+                              ("3 個半到 4 小時", "2 個半到 4 小時"), ("2 或 3 天", "1 或 3 天"),
+                              ("1 到 3 天", "1 或 3 天"), ("１～３ 天", "１、３ 天"),
+                              ("第 1 到第 3 天", "第 1 或第 3 天"),
+                              ("早上 8 點到晚上 8 點", "早上 8 點或晚上 8 點"),
+                              ("1、2、3 天", "2、2、3 天"), ("二至四天半", "三至四天半"),
+                              ("兩天半", "兩天"), ("1/2 天", "1/3 天"),
+                              ("2 星期", "2 禮拜"), ("2 個禮拜", "3 個禮拜"),
+                              ("1-3 天", "2-3 天"), ("一至三天", "二至三天"), ("1 ～ 3 天", "2 ～ 3 天")):
+            with self.subTest(before=before, after=after):
+                order = {**ORDER, "watch": f"觀察 {before} 並記錄狀況"}
+                self.use(steps={"steps": [*STEPS["steps"][:2], f"觀察 {after} 並記錄狀況"]})
+                draft = flows.save_order(self.conn, 1, order)
+                self.assertIn(order["watch"], self.body(draft))
+                self.assertIn("已改用醫囑原文", self.drafts("plan")[0]["flags"])
+
+    def test_recheck_already_in_the_watch_text_can_be_rephrased(self):
+        self.set_status("submitted")
+        order = {**ORDER, "watch": "若持續嘔吐請提早回診"}
+        watch = "若持續嘔吐，請提早回診"
+        self.use(steps={"steps": [*STEPS["steps"][:2], watch]})
+        draft = flows.save_order(self.conn, 1, order)
+        self.assertIn(watch, self.body(draft))
+        self.assertEqual(json.loads(self.drafts("plan")[0]["flags"]), [])
+
+    def test_non_drug_steps_cannot_reintroduce_the_drug_with_different_spacing_or_case(self):
+        self.set_status("submitted")
+        order = {**ORDER, "meds": [{**ORDER["meds"][0], "name": "Test A"}]}
+        self.use(steps={"steps": [*STEPS["steps"][:2], "請再補一份ＴＥＳＴａ"]})
+        draft_id = flows.save_order(self.conn, 1, order)
+        self.assertNotIn("補一份", self.body(draft_id))
+        self.assertIn(ORDER["watch"], self.body(draft_id))
+        self.assertIn("提到用藥", self.drafts("plan")[0]["flags"])
+
+    def test_inconsistent_days_or_missing_steps_use_the_original_order(self):
+        self.set_status("submitted")
+        diet, visit, watch = STEPS["steps"]
+        for steps in ([diet, "7 天後回診", watch], [diet, watch], [diet, visit],
+                      [diet, "13 天後回診", watch], [diet, visit, "7 天後再回診"],
+                      [diet.replace("2 天", "12 天"), visit, watch],
+                      [diet.replace("2 天", "2 週"), visit, watch],
+                      [diet.replace("2 天", "2 個月"), visit, watch],
+                      [diet, visit, "觀察 12 小時後請來電"],
+                      [diet, "3 天後回診，改成 4 天後再來", watch]):
+            with self.subTest(steps=steps):
+                self.use(steps={"steps": steps})
+                draft_id = flows.save_order(self.conn, 1, ORDER)
+                body = self.body(draft_id)
+                self.assertEqual(body, "・示範藥A：每天 2 次，飯後，連續 5 天\n・飲食：當天少量多餐（2 天）"
+                                       "\n・3 天後回診\n・請留意：若持續嘔吐請來電")
+                self.assertTrue(json.loads(self.drafts("plan")[0]["flags"]))
+                self.assertEqual(self.messages(), [])
+
+    def test_unordered_recheck_is_not_shown_or_scheduled(self):
+        self.set_status("submitted")
+        self.use(steps={"steps": ["當天少量多餐，持續 2 天", "下週回診"]})
+        draft_id = flows.save_order(self.conn, 1, {**ORDER, "recheck_days": 0})
+        flows.approve_draft(self.conn, draft_id, self.body(draft_id), now=NOW)
+        self.assertNotIn("下週回診", self.messages("vet")[0]["text"])
+        self.assertFalse(any(r["kind"] == "recheck" for r in self.reminders()))
+
+    def test_diet_duration_needs_a_diet_instruction(self):
+        self.set_status("submitted")
+        self.use(steps=STEPS)
+        before = flows.save_order(self.conn, 1, ORDER)
+        with self.assertRaisesRegex(ValueError, "飲食"):
+            flows.save_order(self.conn, 1, {**ORDER, "diet": {"text": "  ", "days": 4}})
+        self.assertEqual([d["id"] for d in self.drafts("plan")], [before])
+        self.assertEqual(len(self.fake.calls), 1)
+
     def bad(self, **change):
         order = json.loads(json.dumps(ORDER))
         order.update(change)
@@ -1151,14 +1339,15 @@ class ConfirmNoEchoTest(FlowTest):
                 self.conn.execute("DELETE FROM messages")
                 self.conn.execute("UPDATE cases SET status = 'intake', fields = '{}' WHERE id = 1")
                 self.conn.commit()
-                text = self.confirm_after(said, {**FULL_FIELDS, "history": "今天的藥改成每天三次"})
+                text = self.confirm_after(ALL_SAID + "，" + said, {**FULL_FIELDS, "history": "今天的藥改成每天三次"})
                 self.assertNotIn("每天三次", text)
                 self.assertIn("病史", text)  # 項目照列
                 self.assertEqual(json.loads(self.case()["fields"])["history"], "今天的藥改成每天三次")  # 醫院端照原值
 
     def test_brands_and_punctuation_tricks_are_not_echoed(self):
         values = {**FULL_FIELDS, "diet_change": "從皇家換成希爾斯 i/d", "medication": "不！可以每天三次給藥"}
-        text = self.confirm_after("最近從皇家換成希爾斯 i/d，不可以每天三次給藥", values)
+        text = self.confirm_after(ALL_SAID + "，最近從皇家換成希爾斯 i/d，不！可以每天三次給藥", values)
+        self.assertEqual(json.loads(self.case()["fields"]), values)
         for leaked in ("皇家", "希爾斯", "i/d", "每天三次"):
             self.assertNotIn(leaked, text)
 
@@ -1379,6 +1568,15 @@ class ReviseOrderTest(FlowTest):
 
     def approve_revision(self, draft_id, now=LATER):
         flows.approve_draft(self.conn, draft_id, self.body(draft_id), now=now)
+
+    def test_same_drug_with_spacing_width_or_case_changes_is_still_current(self):
+        for name in ("示範藥 Ａ", "示範藥a", "示範藥 A", "示範藥Ａ", "示範藥A"):
+            with self.subTest(name=name):
+                order = {**ORDER, "meds": [{**ORDER["meds"][0], "name": name}]}
+                plan = self.revise(order=order, steps=STEPS)
+                self.assertEqual(flows._off_order_meds(self.conn, 1, "請照醫囑給示範藥A。"), ([], []))
+                self.approve_revision(plan)
+                self.assertEqual(flows._off_order_meds(self.conn, 1, "請照醫囑給示範藥A。"), ([], []))
 
     def test_followup_counts_only_reminders_for_the_current_plan(self):
         flows.tick(self.conn, now=LATER)
@@ -1721,6 +1919,17 @@ class ReplyMedChangeTest(FlowTest):
     def state(self):
         return (len(self.messages()), [tuple(r) for r in self.reminders()], self.case()["order_json"])
 
+    def test_med_change_must_not_join_separate_lines_of_a_reply(self):
+        draft = self.reply_draft()
+        before = self.state()
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline), self.assertRaisesRegex(ValueError, "改藥"):
+                flows.approve_draft(self.conn, draft["id"], f"有狀況請不要自行處理{newline}先停掉示範藥A")
+        self.assertEqual(before, self.state())
+        allowed = "請先幫牠換水\n示範藥A 照醫囑給"
+        flows.approve_draft(self.conn, draft["id"], allowed)
+        self.assertIn(allowed, self.messages("vet")[-1]["text"])
+
     def test_approving_a_reply_that_changes_the_medication_is_refused(self):
         """驗收：核可含「停藥」「改成每天一次」的回覆丟 ValueError、草稿仍 pending、沒有新訊息。"""
         draft = self.reply_draft()
@@ -1906,6 +2115,38 @@ class IntakeRaceTest(FlowTest):
         self.assertEqual(json.loads(self.case()["fields"]), {"chief": "一直在吐"})
         self.assertEqual(self.drafts(), [])
         self.assertEqual(len(self.messages("ai")), 1)
+
+    def test_latest_photo_description_survives_a_correction_returning_to_intake(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+        self.set_status("awaiting_confirm")
+
+        def correcting(_):
+            flows.owner_message(other, 1, "次數改成五次")
+            return {"description": "兩個白點"}
+
+        self.use(photo=correcting, extract=[extract({"frequency": "一天五次"}), extract({"frequency": "共五次"})],
+                 summary={"timeline": "共五次"})
+        flows.owner_message(self.conn, 1, "", image_path="latest.png")
+        self.assertEqual(self.case()["status"], "intake")
+        flows.owner_message(self.conn, 1, "共五次")
+        flows.owner_action(self.conn, 1, "confirm")
+        summary = json.loads(self.case()["summary"])
+        self.assertEqual((summary["photo"], summary["photo_desc"]), ("latest.png", "兩個白點"))
+
+    def test_latest_photo_description_survives_intake_reaching_confirmation(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def slow_photo(_):
+            flows.owner_message(other, 1, ALL_SAID)
+            return {"description": "兩個白點"}
+
+        self.use(photo=slow_photo, extract=extract(FULL_FIELDS), summary={"timeline": "吐了三次"})
+        flows.owner_message(self.conn, 1, "", image_path="first.png")
+        self.assertEqual(self.case()["status"], "awaiting_confirm")
+        flows.owner_action(self.conn, 1, "confirm")
+        self.assertEqual(json.loads(self.case()["summary"])["photo_desc"], "兩個白點")
 
     def test_slow_photo_cannot_overwrite_a_newer_photo_description(self):
         other = db.connect(self.dir / "test.db")

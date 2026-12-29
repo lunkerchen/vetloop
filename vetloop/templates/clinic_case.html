@@ -54,7 +54,11 @@
   <section class="card" id="summary">
     <div class="card-head"><h2>問診摘要</h2><span class="tag-ai">AI 整理，供醫師參考</span></div>
     {% if summary %}
-    {% if summary.provisional %}<p class="hint">AI 摘要尚未完成，以下依問診欄位列出。請對照完整對話與照片。</p>{% endif %}
+    {% if summary.provisional %}
+    <p class="hint">AI 摘要尚未完成，以下依問診欄位列出。請對照完整對話與照片。</p>
+    {% elif summary.fallback %}
+    <p class="hint">AI 摘要未通過檢查或產生失敗，時間軸改用問診欄位。請對照完整對話與照片。</p>
+    {% endif %}
     <p class="timeline">{{ summary.timeline }}</p>
     <dl class="kv">
       {% for key, label in field_labels.items() if summary.fields.get(key) or key != 'history' %}
@@ -120,7 +124,7 @@
         {{ order_view(plan.order, reminder_slots) }}
       </div>
       <div class="pane edit">
-        <h3>AI 照護計畫草稿{% if plan.status == 'pending' %}<span class="muted">要修改請改左邊的醫囑，重新產生</span>{% endif %}</h3>
+        <h3>AI 照護計畫草稿{% if plan.status == 'pending' %}<span class="muted">請先<a href="#order">修改醫囑</a>，再重新產生計畫</span>{% endif %}</h3>
         {{ guardrail_box(plan.flags) }}
         {% if plan.status == 'pending' %}
         <form action="{{ url_for('approve', draft_id=plan.id) }}" method="post" autocomplete="off" data-async data-busy="送出中…"
@@ -147,6 +151,7 @@
     {% if state.messages %}
     <ul class="log">
       {% for m in state.messages %}
+      {% if loop.changed(m.date) and m.date %}<li class="log-date"><time>{{ m.date }}</time></li>{% endif %}
       <li class="log-{{ m.sender }}">
         <span class="who">{{ {'owner': '飼主', 'ai': 'AI', 'vet': vet, 'system': '系統'}[m.sender] }}</span>
         <div class="log-body">

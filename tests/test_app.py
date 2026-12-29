@@ -211,6 +211,7 @@ class DemoScriptTest(AppTest):
         self.assertIn("護欄檢查", html)
         self.assertIn("通過", re.search(r'id="guardrail".*?</div>\s*</div>|id="guardrail".*?</p>', html, re.S).group(0))
         self.assertIn("醫囑原文", html)
+        self.assertIn('href="#order"', html)
         self.assertIn("示範藥A", html)
         self.assertIn("這是王醫師的醫囑", html)  # 預覽就是飼主會看到的格式
         self.assertIn(guardrail.DISCLAIMER, html)
@@ -394,6 +395,19 @@ class UploadTest(AppTest):
 
 
 class ErrorAndPageTest(AppTest):
+    def test_phone_and_clinic_keep_taipei_dates_across_midnight_and_new_year(self):
+        for text, at in [("先前的回報", "2026-12-31T15:59:00+00:00"),
+                         ("新一年的回報", "2026-12-31T16:00:00+00:00"),
+                         ("另一則回報", "2027-01-01T00:02:00+08:00")]:
+            self.sql_write("INSERT INTO messages(case_id,sender,text,created_at) VALUES(1,'owner',?,?)", (text, at))
+        messages = self.state()["messages"]
+        self.assertEqual([(m.get("date"), m["time"]) for m in messages],
+                         [("2026/12/31", "23:59"), ("2027/01/01", "00:00"), ("2027/01/01", "00:02")])
+        history = self.get_ok("/clinic/case/1").split('<ul class="log">')[1].split("</ul>")[0]
+        self.assertEqual(history.count("2026/12/31"), 1)
+        self.assertEqual(history.count("2027/01/01"), 1)
+        self.assertNotIn('class="day-pill">今天', self.get_ok("/phone/1"))
+
     def test_an_open_prompt_cannot_confirm_while_another_window_is_correcting_it(self):
         self.use(extract=extract(FULL_FIELDS))
         original = self.say(ALL_SAID).get_json()["messages"][-1]["id"]
@@ -415,6 +429,24 @@ class ErrorAndPageTest(AppTest):
                                           json={"action": "confirm", "prompt_id": current}).status_code, 200)
         summary = json.loads(self.sql("SELECT summary FROM cases WHERE id=1")[0][0])
         self.assertEqual(summary["fields"]["frequency"], "四次")
+
+    def test_a_rejected_correction_blocks_the_old_prompt_until_clarified(self):
+        self.use(extract=[extract(FULL_FIELDS), extract({"frequency": "一天五次", "energy": "精神差"}),
+                          extract({"frequency": "共五次"})], photo={"description": "一個黃點"}, summary=SUMMARY)
+        old = self.say(ALL_SAID).get_json()["messages"][-1]["id"]
+        state = self.say("次數改成五次，精神差").get_json()
+        self.assertEqual(state["case"]["status"], "intake")
+        self.assertEqual(state["messages"][-1]["actions"], [])
+        self.assertIn("醫院人員", state["messages"][-1]["text"])
+        self.assertIn("一天大概幾次", state["messages"][-1]["text"])
+        self.assertEqual(self.client.post("/api/case/1/action", json={"action": "confirm", "prompt_id": old}).status_code, 400)
+        self.assertEqual(self.act("confirm").status_code, 400)
+        self.assertIn("次數改成五次，精神差", self.get_ok("/clinic/queue"))
+        self.assertIn("一天大概幾次", self.say("", image=True).get_json()["messages"][-1]["text"])
+        current = self.say("共五次").get_json()["messages"][-1]["id"]
+        self.assertEqual(self.client.post("/api/case/1/action", json={"action": "confirm","prompt_id": current}).status_code, 200)
+        fields = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])["fields"]
+        self.assertEqual((fields["frequency"], fields["energy"]), ("共五次", "精神差"))
 
     def test_stale_confirmation_buttons_cannot_act_on_a_newer_prompt(self):
         self.use(extract=extract(FULL_FIELDS), summary=SUMMARY)
@@ -1056,7 +1088,7 @@ class ReviseOrderAppTest(AppTest):
         for leaked in ("示範藥B", "revision", "新醫囑", "更新後"):
             self.assertNotIn(leaked, raw)
         self.assertNotIn("示範藥B", self.get_ok("/phone/1"))
-        # 醫院端：標籤、展開的修改表單（預填新版）、左邊是新版醫囑原文、右邊是新計畫
+        # 醫院端：標籤、展開的修改表單（預填新版）、新版醫囑原文與新計畫
         html = self.get_ok("/clinic/case/1")
         self.assertIn("照護中・新醫囑待核可", html)
         self.assertIn("open", self.revise_details(html).group(1))
@@ -1066,6 +1098,7 @@ class ReviseOrderAppTest(AppTest):
         self.assertIn("示範藥B", plan)
         self.assertNotIn("示範藥A", plan)
         self.assertIn("這是王醫師更新後的醫囑", plan)
+        self.assertIn('href="#order"', plan)
         self.assertIn(guardrail.DISCLAIMER, plan)
         self.assertIn("核可並送出", plan)
         self.assertIn("照護中・新醫囑待核可", self.get_ok("/clinic"))
@@ -1089,6 +1122,7 @@ class ReviseOrderAppTest(AppTest):
         self.assertEqual(self.sql("SELECT revision_json FROM cases WHERE id = 1")[0]["revision_json"], None)
         html = self.get_ok("/clinic/case/1")
         self.assertNotIn("新醫囑待核可", html)
+        self.assertNotIn('href="#order"', html)
         self.assertNotIn("open", self.revise_details(html).group(1))
         self.assertIn('name="med_name" value="示範藥B"', html)  # 現行醫囑已經是新版
         # 之後快轉送出的是新提醒
@@ -1210,6 +1244,20 @@ class MessageRetryTest(AppTest):
 
 
 class InterruptionTest(AppTest):
+    def test_clinic_distinguishes_a_failed_summary_from_one_in_progress(self):
+        for case_id, result in enumerate((llm.LLMError("timeout"), {**SUMMARY, "timeline": "可能是腸胃炎"}), 1):
+            with self.subTest(case_id=case_id):
+                self.use(extract=extract(FULL_FIELDS), summary=result)
+                self.say(ALL_SAID, case=case_id)
+                state = self.act("confirm", case=case_id).get_json()
+                self.assertEqual(state["case"]["status"], "submitted")
+                self.assertNotIn("AI 摘要", str(state))
+                card = re.search(r'id="summary">.*?</section>', self.get_ok(f"/clinic/case/{case_id}"), re.S).group(0)
+                self.assertIn("AI 摘要未通過檢查或產生失敗", card)
+                self.assertIn("吐了三次", card)
+                self.assertNotIn("尚未完成", card)
+                self.assertNotIn("可能是腸胃炎", card)
+
     @staticmethod
     def interrupt(_):
         raise SystemExit()
@@ -1289,6 +1337,42 @@ class InterruptionTest(AppTest):
 
 class ResetTest(AppTest):
     """gpt-6.1-sol 第 4 次 P1：重設後手機與醫院頁靠 id 和 sig 判斷重畫，不能和上一輪撞在一起。"""
+
+    def test_reset_cleanup_does_not_remove_the_next_cases_upload(self):
+        self.use(extract=extract({}), photo={"description": "一個白點"})
+        old = self.say("舊照片", image=True).get_json()["photo"]
+        reset = db.reset_demo
+        new = []
+
+        def reset_then_upload(conn):
+            reset(conn)
+            with self.app.app_context(), self.app.test_client() as client:
+                data = {"text": "新照片", "image": (io.BytesIO(PNG), "new.png")}
+                new.append(client.post("/api/case/1/message", data=data).get_json()["photo"])
+
+        with mock.patch.object(db, "reset_demo", reset_then_upload):
+            self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.assertEqual(self.fetch(old)[0], 404)
+        self.assertEqual(self.state()["photo"], new[0])
+        self.assertEqual(self.fetch(new[0]), (200, PNG))
+
+    def test_phone_case_and_conversation_share_one_read_snapshot(self):
+        self.use(extract=extract(FULL_FIELDS))
+        before = self.say(ALL_SAID).get_json()
+        other = db.connect(self.db_path)
+        self.addCleanup(other.close)
+        read_case = app_module.get_case
+
+        def read_then_reset(conn, case_id):
+            case = read_case(conn, case_id)
+            db.reset_demo(other)
+            return case
+
+        with mock.patch.object(app_module, "get_case", read_then_reset):
+            self.assertEqual(self.state(), before)
+        after = self.state()
+        self.assertNotEqual(after["case"]["gen"], before["case"]["gen"])
+        self.assertEqual(after["messages"], [])
 
     def test_reset_gives_new_message_ids_and_a_new_sig(self):
         self.use(extract=extract({"chief": "麻糬今天一直在吐"}))
