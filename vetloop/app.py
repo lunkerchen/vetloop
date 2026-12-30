@@ -174,6 +174,13 @@ def clinic_sig(version, message_id, plan_ready, provisional):
     return f"{version}|{message_id or 0}|{int(bool(plan_ready))}|{int(bool(provisional))}"
 
 
+def _queue_progress(conn):
+    cases = conn.execute(
+        "SELECT id, status, order_json FROM cases WHERE status = 'in_care' AND id IN"
+        " (SELECT case_id FROM drafts WHERE status = 'pending' AND kind != 'plan' AND body IS NOT NULL)")
+    return {c["id"]: flows.med_progress(conn, c) for c in cases}
+
+
 def clinic_state(conn) -> dict:
     rows = conn.execute(
         "SELECT c.id, c.pet_name, c.status, c.gen, c.revision_json IS NOT NULL AS revision_json,"
@@ -188,7 +195,8 @@ def clinic_state(conn) -> dict:
               "sig": clinic_sig(flows.order_version(c, c["plan_id"]), c["message_id"], c["ready"], c["provisional"])}
              for c in rows]
     ids = pending_stats(conn)
-    return {"cases": cases, "pending": len(ids), "last_pending_id": ids[-1] if ids else 0, "pending_ids": ids}
+    return {"cases": cases, "pending": len(ids), "last_pending_id": ids[-1] if ids else 0, "pending_ids": ids,
+            "med_progress": {k: flows.progress_key(v) for k, v in _queue_progress(conn).items()} if ids else {}}
 
 
 def _read_image(file):
@@ -293,12 +301,16 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.errorhandler(ValueError)
     def bad_request(e):
+        if isinstance(e, flows.StaleDraft):
+            return jsonify(error=str(e), stale=True), 400
         return _error(str(e), 400)
 
     @app.errorhandler(LookupError)
     def not_found(e):
         if isinstance(e, (KeyError, IndexError)):  # 這是程式錯誤，不要被當成 404 吞掉
             raise e
+        if request.endpoint == "approve":
+            return jsonify(error=str(e), stale=True), 404
         return _error(str(e), 404)
 
     @app.errorhandler(413)
@@ -465,7 +477,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         draft = conn.execute("SELECT case_id, kind FROM drafts WHERE id = ?", (draft_id,)).fetchone()
         if draft is None:
             raise LookupError(f"找不到草稿 {draft_id}")
-        flows.approve_draft(conn, draft_id, _form_text("final_text"))
+        flows.approve_draft(conn, draft_id, _form_text("final_text"), expected_progress=request.form.get("med_progress"))
         if draft["kind"] == "plan":
             return _ok(url_for("clinic_case", case_id=draft["case_id"]))
         return _ok(url_for("queue"))
@@ -494,12 +506,14 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return _ok(url_for("clinic"))
 
     @app.get("/clinic/queue")
+    @_read_snapshot
     def queue():
         conn = get_db()
         # 新草稿直接對應原訊息。只有舊資料需要依時間找最近的一則，略過按鈕文字。
         labels = tuple(flows.ACTION_LABELS.values())
         rows = conn.execute(
             "SELECT d.*, c.pet_name, c.owner_name, c.vet_name, m.text AS owner_text, m.image AS owner_image"
+            ", CASE WHEN s.message_id IS NOT NULL THEN m.created_at END AS reported_at"
             " FROM drafts d JOIN cases c ON c.id = d.case_id"
             " LEFT JOIN draft_sources s ON s.draft_id = d.id"
             " LEFT JOIN messages m ON m.case_id = d.case_id AND m.id = COALESCE(s.message_id,"
@@ -507,9 +521,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             f"   AND created_at <= d.created_at AND text NOT IN ({','.join('?' * len(labels))})"
             "   ORDER BY id DESC LIMIT 1))"
             " WHERE d.status = 'pending' AND d.kind != 'plan' AND d.body IS NOT NULL ORDER BY d.id", labels).fetchall()
-        drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"), "time": _short_time(r["created_at"])}
-                  for r in rows]
-        return render_clinic("queue.html", drafts=drafts, short_note=SHORT_NOTE)
+        drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"),
+                   "time": _short_time(r["reported_at"] or r["created_at"])} for r in rows]
+        return render_clinic("queue.html", drafts=drafts, short_note=SHORT_NOTE,
+                             progress=_queue_progress(conn), progress_key=flows.progress_key)
 
     if start_ticker:
         threading.Thread(target=_ticker, args=(app, path), daemon=True, name="vetloop-ticker").start()

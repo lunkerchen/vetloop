@@ -132,6 +132,10 @@ class StaleCase(ValueError):
     """等 AI 的時候 Demo 被重設了：這個請求屬於舊案例，結果整個丟掉。"""
 
 
+class StaleDraft(ValueError):
+    """草稿或用藥進度已改變，必須更新後重新核對。"""
+
+
 def _ask(conn, case, system, user, schema, image_path=None):
     """呼叫 LLM；失敗或回傳格式不對都回 None，由呼叫端決定退路。
 
@@ -437,6 +441,22 @@ def _care_version(conn, case_id):
                         " AND kind = 'plan' AND status = 'sent') FROM cases WHERE id = ?", (case_id,)).fetchone()
 
 
+def med_progress(conn, case):
+    if case["status"] != "in_care":
+        return None
+    # 核可時一次新增整個療程，舊版已送出的提醒仍在表內，但不計入現行療程。
+    order = json.loads(case["order_json"] or "{}")
+    total = sum(m["times_per_day"] * m["days"] for m in order.get("meds", []))
+    return dict(conn.execute(
+        "SELECT COUNT(sent_at) AS sent, COUNT(acked_at) AS acked FROM"
+        " (SELECT sent_at, acked_at FROM reminders WHERE case_id = ? AND kind = 'med' ORDER BY id DESC LIMIT ?)",
+        (case["id"], total)).fetchone())
+
+
+def progress_key(progress):
+    return f"{progress['sent']}/{progress['acked']}" if progress else ""
+
+
 def _in_care(conn, case, text):
     """照護中飼主回報：只建草稿給獸醫審，不自動回覆。"""
     case_id = case["id"]
@@ -444,20 +464,17 @@ def _in_care(conn, case, text):
     if not text:
         return _handoff(conn, case_id, text, "飼主只傳了照片，請查看原圖後回覆")
     order = json.loads(case["order_json"] or "{}")
-    # 核可時一次新增整個療程，舊版已送出的提醒仍在表內，但不計入現行療程。
-    total = sum(m["times_per_day"] * m["days"] for m in order.get("meds", []))
-    reminders = conn.execute(
-        "SELECT COUNT(sent_at) AS sent, COUNT(acked_at) AS acked FROM"
-        " (SELECT sent_at, acked_at FROM reminders WHERE case_id = ? AND kind = 'med' ORDER BY id DESC LIMIT ?)",
-        (case_id, total)).fetchone()
+    reminders = med_progress(conn, case)
     user = _j({
         "care_plan": {"order": order, "text": _plan_text(conn, case_id)},
-        "reminders": {"sent": reminders["sent"], "acked": reminders["acked"]},
+        "reminders": reminders,
         "message": text})
     version = _care_version(conn, case_id)
     result = _ask(conn, case, REPLY_SYSTEM, user, REPLY_SCHEMA)
     if _care_version(conn, case_id) != version:
         return _handoff(conn, case_id, text, STALE_FLAG)  # AI 起草期間新版醫囑核可了：草稿是照舊醫囑寫的
+    if med_progress(conn, case) != reminders:
+        return _handoff(conn, case_id, text, "起草期間用藥提醒紀錄已更新，請核對最新回報後撰寫")
     summary, reply = (result or {}).get("change_summary"), (result or {}).get("reply")
     if not (isinstance(summary, str) and isinstance(reply, str) and reply.strip()):
         return _handoff(conn, case_id, text)
@@ -763,13 +780,13 @@ def _draft_text(value):
     return (value or "").strip().replace("\r\n", "\n").replace("\r", "\n")
 
 
-def approve_draft(conn, draft_id, final_text, now=None):
+def approve_draft(conn, draft_id, final_text, now=None, *, expected_progress=None):
     """獸醫核可：把（可能改過的）文字送給飼主。plan 草稿另外建提醒並進入照護中。"""
     draft = conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
     if draft is None:
         raise LookupError(f"找不到草稿 {draft_id}")
     if draft["status"] != "pending":
-        raise ValueError("這份草稿已經送出")
+        raise StaleDraft("這份草稿已經送出")
     if draft["body"] is None:
         raise ValueError("這份草稿尚未完成，請稍後重新整理")
     final = _draft_text(final_text)
@@ -791,6 +808,9 @@ def approve_draft(conn, draft_id, final_text, now=None):
         # 等鎖時另一個視窗可能剛核可首份醫囑，原本不認得的藥名要再檢查。
         if checked is not None and (current := _med_names_ever(conn, case_id)) != checked:
             _check_reply_meds(final, current)
+        if draft["kind"] != "plan" and expected_progress is not None:
+            if progress_key(med_progress(conn, _case(conn, case_id))) != expected_progress:
+                raise StaleDraft("用藥提醒紀錄已更新，回覆尚未送出。請按「有新動態」核對最新進度後再送出。")
         _send_approved(conn, case, draft, final, _when(now))
 
 
@@ -801,7 +821,7 @@ def _send_approved(conn, case, draft, final, now):
         "UPDATE drafts SET status = 'sent', edited = ?, sent_at = ? WHERE id = ? AND status = 'pending'",
         (int(final != _draft_text(draft["body"])), db.iso(now), draft_id)).rowcount
     if changed != 1:
-        raise ValueError("這份草稿已經送出")
+        raise StaleDraft("這份草稿已經送出或作廢")
     if draft["kind"] == "plan":
         # 計畫必須是目前這一版醫囑產生的，提醒也照同一版建立，計畫和提醒才不會對不上。
         # 案例狀態在交易裡重讀（不用 _begin 前讀到的值）：ordered 是第一份計畫，in_care 是照護中的新版醫囑
@@ -815,7 +835,7 @@ def _send_approved(conn, case, draft, final, now):
                 "UPDATE cases SET status = 'in_care' WHERE id = ? AND status = 'ordered' AND order_json = ?",
                 (case_id, draft["order_json"])).rowcount
         if moved != 1:
-            raise ValueError("醫囑已經更新，請重新整理" if revising else "醫囑已經更新，或這個案例的計畫已經核可，請重新整理")
+            raise StaleDraft("醫囑已經更新，請重新整理" if revising else "醫囑已經更新，或這個案例的計畫已經核可，請重新整理")
         conn.execute("DELETE FROM drafts WHERE case_id = ? AND kind = 'plan' AND status = 'pending'", (case_id,))
         cancelled = 0
         if revising:

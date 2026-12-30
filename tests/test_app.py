@@ -1288,6 +1288,125 @@ class ReviseOrderAppTest(AppTest):
         self.assertEqual(r.status_code, 200)
         self.assertIsNotNone(self.sql("SELECT revision_json FROM cases WHERE id = 1")[0]["revision_json"])
 
+    def test_queue_times_the_report_even_when_a_draft_finishes_the_next_day(self):
+        self.reach_in_care()
+        start = app_module.datetime(2026, 12, 31, 23, 59, tzinfo=db.TZ)
+        with mock.patch.object(db, "now", return_value=start) as clock:
+            def after_midnight(_):
+                clock.return_value = app_module.datetime(2027, 1, 1, 0, 1, tzinfo=db.TZ)
+                return REPLY
+
+            self.use(reply=after_midnight)
+            self.assertEqual(self.say("剛才的回報").status_code, 200)
+        html = self.get_ok("/clinic/queue")
+        self.assertIn("回報 12/31 23:59", html)
+        self.assertNotIn("01/01 00:01", html)
+        self.sql_write("DELETE FROM draft_sources")
+        legacy = self.get_ok("/clinic/queue")
+        self.assertIn("建稿 01/01 00:01", legacy)
+        self.assertIn("依建稿時間推估", legacy)
+        self.assertIn("剛才的回報", legacy)
+
+    def test_pre_care_reply_must_be_rechecked_when_the_first_plan_takes_effect(self):
+        self.reach_submitted()
+        self.say("還有一個問題")
+        page = self.get_ok("/clinic/queue")
+        url = f"/clinic/draft/{self.draft_id(page)}/approve"
+        self.assertIn('name="med_progress" value=""', page)
+        self.reach_in_care()
+        form = {"final_text": "還在等醫囑。", "med_progress": ""}
+        self.assertEqual(self.client.post(url, data=form).status_code, 400)
+        self.assertFalse(any("還在等醫囑" in m["text"] for m in self.state()["messages"]))
+        self.assertIn('name="med_progress" value="0/0"', self.get_ok("/clinic/queue"))
+        self.assertEqual(self.client.post(url, data={"final_text": "已核對。", "med_progress": "0/0"}).status_code, 200)
+
+    def test_queue_shows_progress_from_the_same_snapshot_as_the_report(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("第一筆回報")
+        before = self.get_ok("/clinic/queue")
+        other = db.connect(self.db_path)
+        self.addCleanup(other.close)
+        short_time = app_module._short_time
+
+        def send_before_count(iso):
+            self.assertTrue(flows.fast_forward(other, 1))
+            return short_time(iso)
+
+        with mock.patch.object(app_module, "_short_time", send_before_count):
+            self.assertEqual(self.get_ok("/clinic/queue"), before)
+        self.assertIn('name="med_progress" value="1/0"', self.get_ok("/clinic/queue"))
+
+    def test_queue_checks_reminder_progress_again_at_approval(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("請再次確認提醒紀錄")
+        page = self.get_ok("/clinic/queue")
+        url = f"/clinic/draft/{self.draft_id(page)}/approve"
+        self.assertIn('name="med_progress" value="0/0"', page)
+        self.assertIn("本期用藥提醒已送出 0 則，已回報餵藥 0 則", page)
+        original = self.client.get("/api/clinic").get_json()
+        self.assertEqual(self.client.post("/clinic/case/1/fast-forward").status_code, 200)
+        form = {"final_text": "已核對進度。", "med_progress": "0/0"}
+        self.assertEqual(self.client.post(url, data=form).status_code, 400)
+        current = self.client.get("/api/clinic").get_json()
+        self.assertEqual(original["pending_ids"], current["pending_ids"])
+        self.assertEqual(current["med_progress"], {"1": "1/0"})
+        self.assertIn('name="med_progress" value="1/0"', self.get_ok("/clinic/queue"))
+        med = next(r for r in self.state()["reminders"] if r["sent_at"] and r["kind"] == "med")
+        self.assertEqual(self.act("ack", med["id"]).status_code, 200)
+        refused = self.client.post(url, data={**form, "med_progress": "1/0"})
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("提醒紀錄已更新", refused.get_json()["error"])
+        self.assertTrue(refused.get_json().get("stale"))
+        invalid = self.client.post(url, data={"final_text": " ", "med_progress": "1/1"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertNotIn("stale", invalid.get_json())
+        self.assertFalse(any("已核對進度" in m["text"] for m in self.state()["messages"]))
+        self.assertIn("本期用藥提醒已送出 1 則，已回報餵藥 1 則", self.get_ok("/clinic/queue"))
+        self.assertEqual(self.client.post(url, data={**form, "med_progress": "1/1"}).status_code, 200)
+        self.assertIn("已核對進度", self.state()["messages"][-1]["text"])
+
+    def test_a_reminder_sent_while_waiting_for_approval_lock_prevents_stale_reply(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("要確認提醒")
+        page = self.get_ok("/clinic/queue")
+        url = f"/clinic/draft/{self.draft_id(page)}/approve"
+        original = flows._begin
+
+        def send_first(conn):
+            with mock.patch.object(flows, "_begin", original):
+                response = self.app.test_client().post("/clinic/case/1/fast-forward")
+                self.assertEqual(response.status_code, 200)
+            original(conn)
+
+        with mock.patch.object(flows, "_begin", send_first):
+            response = self.client.post(url, data={"final_text": "原本尚未發送", "med_progress": "0/0"})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 1)
+        self.assertFalse(any("原本尚未發送" in m["text"] for m in self.state()["messages"]))
+
+    def test_sent_or_replaced_drafts_tell_the_clinic_to_refresh(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("第一則回報")
+        self.say("第二則回報")
+        first, second = re.findall(r'form[^>]+action="(/clinic/draft/\d+/approve)"', self.get_ok("/clinic/queue"))
+        form = {"final_text": "已收到。", "med_progress": "0/0"}
+        self.assertEqual(self.client.post(first, data=form).status_code, 200)
+        sent = self.client.post(first, data=form)
+        self.assertEqual(sent.status_code, 400)
+        self.assertTrue(sent.get_json().get("stale"))
+        self.revise()
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+        url = f"/clinic/draft/{plan}/approve"
+        self.assertEqual(self.client.post(url, data={"final_text": self.plan_body(plan)}).status_code, 200)
+        removed = self.client.post(second, data=form)
+        self.assertEqual(removed.status_code, 404)
+        self.assertTrue(removed.get_json().get("stale"))
+        self.assertEqual(sum("已收到。" in m["text"] for m in self.state()["messages"]), 1)
+
     def test_queue_refuses_a_reply_that_changes_the_medication(self):
         """驗收：佇列核可含停藥的回覆回 400 且訊息含「修改醫囑」；草稿上先標出 flag，錯誤就地顯示。"""
         self.reach_in_care()
@@ -1380,6 +1499,42 @@ class MessageRetryTest(AppTest):
         self.assertEqual(rejected.status_code, 400)
         self.assertIn("error", rejected.get_json())
         self.assertIn("messages", self.say("後續回報").get_json())
+
+    def test_ack_during_reply_does_not_offer_the_old_count_for_approval(self):
+        self.reach_in_care()
+        self.assertEqual(self.client.post("/clinic/case/1/fast-forward").status_code, 200)
+        med = next(r for r in self.state()["reminders"] if r["kind"] == "med" and r["sent_at"])
+
+        def reply(payload):
+            self.assertEqual(json.loads(payload)["reminders"], {"sent": 1, "acked": 0})
+            other = self.app.test_client()
+            ack = other.post("/api/case/1/action", json={"action": "ack", "reminder_id": med["id"]})
+            self.assertEqual(ack.status_code, 200)
+            return {**REPLY, "reply": "先前的提醒還沒收到回報。"}
+
+        self.use(reply=reply, photo={"description": "一個白點"})
+        state = self.say("請確認回報進度", image=True).get_json()
+        page = self.get_ok("/clinic/queue")
+        self.assertNotIn("先前的提醒還沒收到回報", page)
+        self.assertIn("請確認回報進度", page)
+        self.assertIn(state["photo"], page)
+        self.assertIn("提醒紀錄已更新", page)
+        pending = self.sql("SELECT kind, body FROM drafts WHERE status='pending'")
+        self.assertEqual([tuple(d) for d in pending], [("handoff", "")])
+
+    def test_new_med_reminder_during_reply_is_rechecked_before_drafting(self):
+        self.reach_in_care()
+
+        def reply(payload):
+            self.assertEqual(json.loads(payload)["reminders"], {"sent": 0, "acked": 0})
+            other = self.app.test_client()
+            self.assertEqual(other.post("/clinic/case/1/fast-forward").status_code, 200)
+            return {**REPLY, "reply": "目前還沒有發出任何提醒。"}
+
+        self.use(reply=reply)
+        self.assertEqual(self.say("第一筆提醒寄了嗎").status_code, 200)
+        self.assertNotIn("目前還沒有發出任何提醒", self.get_ok("/clinic/queue"))
+        self.assertIn("提醒紀錄已更新", self.get_ok("/clinic/queue"))
 
     def test_ack_retry_is_bound_to_one_reminder_and_one_report(self):
         self.reach_in_care()

@@ -17,6 +17,7 @@
     if (!res.ok) {
       const error = new Error(data?.error || `發生錯誤（${res.status}）`);
       error.rejected = res.status >= 400 && res.status < 500 && !!data?.error;
+      error.stale = data?.stale === true;
       throw error;
     }
     if (!data) throw new Error('回應不完整，請先確認最新狀態。');
@@ -73,9 +74,18 @@
     formError(form, '沒有收到送出結果，正在核對最新狀態。請勿重送。');
   }
 
+  function markStale(form) {
+    form.removeAttribute('data-unconfirmed');
+    form.setAttribute('data-stale', '');
+    pill.hidden = false;
+  }
+
   function setBusy(busy) {
     pill.disabled = busy;
-    for (const button of document.querySelectorAll('#queue-page button[type=submit]')) {
+    // 只恢復這次停用的按鈕，不能打開原本就沒有下一則提醒的快轉。
+    const selector = 'form[data-async] button[type=submit]' + (busy ? ':enabled' : '[data-paused]');
+    for (const button of document.querySelectorAll(selector)) {
+      button.toggleAttribute('data-paused', busy);
       button.disabled = busy || locked(button.form);
     }
   }
@@ -95,7 +105,6 @@
     setBusy(true);
     form.inert = true;
     if (orderForm) orderForm.inert = true;
-    button.disabled = true;
     button.textContent = form.dataset.busy || '處理中…';
     try {
       const data = await request(form.action, { method: 'POST', body: new FormData(form) }, POST_TIMEOUT_MS);
@@ -111,13 +120,16 @@
         go(data.next);
       }
     } catch (err) {
-      if (err.rejected) formError(form, err.message);
-      else markUnconfirmed(form);
+      if (err.rejected) {
+        if (err.stale) markStale(form);
+        formError(form, err.message);
+      } else markUnconfirmed(form);
       setBusy(false);
       form.inert = false;
       if (orderForm) orderForm.inert = false;
-      button.disabled = locked(form);
       button.textContent = label;
+      // 錯誤訊息會把按鈕往下推，窄螢幕容易被浮動的更新提示蓋住。
+      if (queuePage) $('.form-error', form).scrollIntoView({ block: 'center' });
     }
   });
   // 從上一頁回來時，別讓按鈕卡在「處理中」
@@ -196,7 +208,10 @@
   const pill = $('#update-pill');
   function matchesQueue(page, s) {
     const drafts = page.querySelectorAll('.draft');
-    return drafts.length === s.pending && s.pending_ids.every((id, i) => drafts[i].id === 'draft-' + id);
+    return drafts.length === s.pending && s.pending_ids.every((id, i) => {
+      const progress = $('input[name=med_progress]', drafts[i]);
+      return drafts[i].id === 'draft-' + id && progress && progress.value === (s.med_progress[progress.dataset.caseId] ?? '');
+    });
   }
 
   async function loadPage() {
@@ -214,22 +229,20 @@
     const waiting = document.querySelectorAll('form[data-unconfirmed]');
     if (!waiting.length || pill.disabled) return;
     // 原請求可能晚於第一次核對才寫入。版本不變時開放重試，不重複下載整頁。
-    const version = JSON.stringify(queuePage ? state.pending_ids : state.cases.map(c => c.sig));
+    const version = JSON.stringify(queuePage ? [state.pending_ids, state.med_progress] : state.cases.map(c => c.sig));
     if ([...waiting].every(f => f.dataset.unconfirmed === version)) return;
     for (const form of waiting) markUnconfirmed(form);
     const page = await loadPage();
     if (pill.disabled) return;
     for (const form of waiting) {
       if (!form.isConnected || form.hasAttribute('data-stale')) continue;
-      // 核可看草稿編號，其餘操作還要核對醫囑版本、提醒編號或示範世代。
+      // 核對送出對象及隱藏欄位，包含用藥進度、醫囑版本、提醒編號或示範世代。
       const current = [...page.querySelectorAll('form[data-async]')].find(f =>
         f.getAttribute('action') === form.getAttribute('action'));
       const valid = current && [...form.querySelectorAll('input[type=hidden]')].every(f =>
         current.elements.namedItem(f.name)?.value === f.value);
       if (!valid) {
-        form.removeAttribute('data-unconfirmed');
-        form.setAttribute('data-stale', '');
-        pill.hidden = false;
+        markStale(form);
         formError(form, '資料已更新，這份表單已失效。請先複製需要保留的文字，再按「有新動態」核對。');
       } else {
         form.dataset.unconfirmed = version;
@@ -275,8 +288,7 @@
           }
         } else {
           if (edited(editor)) stale = true;
-          editor.form.removeAttribute('data-unconfirmed');
-          editor.form.setAttribute('data-stale', '');
+          markStale(editor.form);
           formError(editor.form, '這份草稿已送出或作廢。可先複製文字，再更新佇列。');
         }
       }
@@ -309,7 +321,7 @@
 
   async function refreshClinic() {
     const s = await request('/api/clinic');
-    if (!Array.isArray(s.pending_ids) || s.pending_ids.length !== s.pending || !Array.isArray(s.cases)) {
+    if (!Array.isArray(s.pending_ids) || s.pending_ids.length !== s.pending || !Array.isArray(s.cases) || !s.med_progress) {
       throw new Error('未收到完整案例狀態');
     }
     setPending(s.pending);

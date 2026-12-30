@@ -12,11 +12,12 @@
   <header class="draft-head">
     <strong>{{ d.pet_name }}</strong><span class="muted">{{ d.owner_name }}</span>
     <span class="badge {{ 's-ordered' if d.kind == 'reply' else 's-awaiting_confirm' }}">{{ '回覆草稿' if d.kind == 'reply' else '需人員回覆' }}</span>
-    <time class="muted">{{ d.time }}</time>
+    <time class="muted">{{ '回報' if d.reported_at else '建稿' }} {{ d.time }}</time>
   </header>
   <div class="compare">
     <div class="pane">
       <h3>飼主回報</h3>
+      {% if not d.reported_at %}<p class="hint">舊資料依建稿時間推估，請核對原始對話。</p>{% endif %}
       <blockquote>{{ d.owner_text or '（傳了一張照片）' }}</blockquote>
       {% if d.owner_image %}
       <a class="photo" href="{{ url_for('uploads', name=d.owner_image) }}" target="_blank" rel="noopener">
@@ -29,12 +30,15 @@
     </div>
     <form class="pane edit" action="{{ url_for('approve', draft_id=d.id) }}" method="post" autocomplete="off" data-async data-busy="送出中…"
           {% if d.flags %}data-confirm="護欄有 {{ d.flags|length }} 項提醒，確定仍要核可並送出？"{% endif %}>
+      {% set counts = progress.get(d.case_id) %}
+      <input type="hidden" name="med_progress" value="{{ progress_key(counts) }}" data-case-id="{{ d.case_id }}">
       <h3>{{ '回覆（AI 草稿，可編輯）' if d.kind == 'reply' else '回覆（請人員撰寫）' }}</h3>
+      {% if counts %}<p class="hint">本期用藥提醒已送出 {{ counts.sent }} 則，已回報餵藥 {{ counts.acked }} 則</p>{% endif %}
       <div class="msg-preview">
         <textarea name="final_text" rows="5" required placeholder="輸入要送給飼主的回覆">{{ d.body }}</textarea>
         <div class="preview-foot">送出時會自動附上：（{{ d.vet_name }}已確認）<br>{{ short_note }}</div>
       </div>
-      <p class="form-error" hidden></p>
+      <p class="form-error" role="alert" hidden></p>
       <button type="submit" class="btn primary big">核可並送出</button>
     </form>
   </div>

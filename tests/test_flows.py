@@ -1781,6 +1781,21 @@ class ReviseOrderTest(FlowTest):
                 self.approve_revision(plan)
                 self.assertEqual(flows._off_order_meds(self.conn, 1, "請照醫囑給示範藥A。"), ([], []))
 
+    def test_ack_for_previous_plan_during_reply_keeps_the_current_draft(self):
+        flows.tick(self.conn, now=LATER)
+        previous = self.reminders()[0]["id"]
+        self.approve_revision(self.revise())
+
+        def reply(payload):
+            self.assertEqual(json.loads(payload)["reminders"], {"sent": 0, "acked": 0})
+            flows.owner_action(self.conn, 1, "ack", previous)
+            return {"change_summary": "詢問提醒", "reply": "目前還沒送出新版提醒。", "confidence": 1}
+
+        self.use(reply=reply)
+        flows.owner_message(self.conn, 1, "想問新版提醒")
+        self.assertEqual([r["body"] for r in self.drafts("reply", "pending")], ["目前還沒送出新版提醒。"])
+        self.assertEqual(self.drafts("handoff"), [])
+
     def test_followup_counts_only_reminders_for_the_current_plan(self):
         flows.tick(self.conn, now=LATER)
         old = self.reminders()[0]["id"]
