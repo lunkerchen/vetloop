@@ -1049,6 +1049,63 @@ class ReviseOrderAppTest(AppTest):
         page = self.get_ok("/clinic/case/1")
         return {**ORDER_FORM, **dict(re.findall(r'name="(order_version)" value="([^"]+)"', page))}
 
+    def test_changed_clinic_forms_request_refresh_without_locking_ordinary_input_errors(self):
+        self.reach_in_care()
+        order = self.order_form()
+        fast = "/clinic/case/1/fast-forward"
+        reminder = {"reminder_id": self.state()["reminders"][0]["id"]}
+        reset = {"case_gen": self.state()["case"]["gen"]}
+        invalid = self.client.post("/clinic/case/1/order", data={**order, "med_days": "0"})
+        self.assertEqual(invalid.status_code, 400)
+        self.assertNotIn("stale", invalid.get_json())
+
+        def rejected(url, data):
+            before = self.state()
+            response = self.client.post(url, data=data)
+            self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.state(), before)
+            self.assertIs(response.get_json().get("stale"), True)
+
+        self.assertEqual(self.client.post(fast, data=reminder).status_code, 200)
+        with self.subTest(action="fast-forward"):
+            rejected(fast, reminder)
+        self.revise()
+        with self.subTest(action="order"):
+            rejected("/clinic/case/1/order", order)
+        self.assertEqual(self.client.post("/clinic/reset", data=reset).status_code, 200)
+        with self.subTest(action="reset"):
+            rejected("/clinic/reset", reset)
+
+    def test_order_superseded_during_generation_also_requires_refresh(self):
+        self.reach_in_care()
+
+        def newer_order(_):
+            with mock.patch.object(flows, "llm_call", FakeLLM(steps=STEPS_REVISED)):
+                result = self.app.test_client().post("/clinic/case/1/order", data=REVISED_FORM)
+                self.assertEqual(result.status_code, 200)
+            return STEPS
+
+        self.use(steps=newer_order)
+        response = self.client.post("/clinic/case/1/order", data=self.order_form())
+        self.assertEqual(response.status_code, 400)
+        self.assertIs(response.get_json().get("stale"), True)
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+        self.assertIn(REVISED_FORM["med_name"], self.plan_body(plan))
+
+    def test_reset_while_generating_the_plan_invalidates_the_order_form(self):
+        self.reach_submitted()
+
+        def reset(_):
+            self.assertEqual(self.app.test_client().post("/clinic/reset").status_code, 200)
+            return STEPS
+
+        self.use(steps=reset)
+        response = self.client.post("/clinic/case/1/order", data=self.order_form())
+        self.assertEqual(response.status_code, 400)
+        self.assertIs(response.get_json().get("stale"), True)
+        self.assertEqual(self.state()["case"]["status"], "intake")
+        self.assertEqual(self.sql("SELECT * FROM drafts"), [])
+
     def test_an_old_order_form_cannot_replace_a_pending_or_approved_revision(self):
         self.reach_in_care()
         old = self.order_form()

@@ -27,13 +27,22 @@
   function formError(form, message) {
     const box = $('.form-error', form);
     if (!box) { alert(message); return; }
+    const hint = $('.voice-hint', box);
     box.textContent = message;
+    if (message && hint) box.append(hint);
     box.hidden = !message;
   }
 
   const orderForm = $('#order form');
   let rec = null;
-  const voiceHint = '請先結束語音輸入，等文字顯示並核對後再操作。';
+  // 語音提示與表單送達狀態各自清除，避免蓋掉仍需核對的回條。
+  function voiceHint(form, message = '請先結束語音輸入，等文字顯示並核對後再操作。') {
+    const box = $('.form-error', form);
+    if (!box) return alert(message);
+    $('.voice-hint', box)?.remove();
+    box.append(el('span', 'voice-hint', message));
+    box.hidden = false;
+  }
   const orderValues = () => orderForm && new URLSearchParams(new FormData(orderForm)).toString();
   const originalOrder = orderValues();
   const orderEdited = () => orderValues() !== originalOrder;
@@ -77,6 +86,7 @@
   function markStale(form) {
     form.removeAttribute('data-unconfirmed');
     form.setAttribute('data-stale', '');
+    if (form === orderForm && mic) mic.disabled = true;
     pill.hidden = false;
   }
 
@@ -95,7 +105,7 @@
     if (!form) return;
     e.preventDefault();
     if (pill.disabled || form.inert || locked(form)) return;
-    if (rec) return formError(form, voiceHint);
+    if (rec) return voiceHint(form);
     if (form !== orderForm && orderEdited() &&
         !confirm('醫囑還有未儲存的修改。繼續會放棄修改並依原計畫操作，確定繼續？')) return;
     if (form.dataset.confirm && !confirm(form.dataset.confirm)) return;
@@ -129,7 +139,7 @@
       if (orderForm) orderForm.inert = false;
       button.textContent = label;
       // 錯誤訊息會把按鈕往下推，窄螢幕容易被浮動的更新提示蓋住。
-      if (queuePage) $('.form-error', form).scrollIntoView({ block: 'center' });
+      if (queuePage || err.stale) $('.form-error', form).scrollIntoView({ block: 'center' });
     }
   });
   // 從上一頁回來時，別讓按鈕卡在「處理中」
@@ -156,32 +166,43 @@
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (mic && Recognition) {
     const note = $('#note');
+    const clearVoiceHints = () => {
+      for (const hint of document.querySelectorAll('.voice-hint')) {
+        const box = hint.parentElement;
+        hint.remove();
+        box.hidden = !box.textContent;
+      }
+    };
+    let stopTimer;
     const finish = () => {
+      clearTimeout(stopTimer);
       if (rec) rec.onresult = rec.onerror = rec.onend = null;
       rec = null;
       mic.disabled = false;
       mic.classList.remove('on');
       mic.setAttribute('aria-pressed', 'false');
-      for (const box of document.querySelectorAll('.form-error')) {
-        if (box.textContent === voiceHint) box.hidden = true;
-      }
+      clearVoiceHints();
     };
     const failed = () => {
       finish();
-      formError(note.form, '語音輸入失敗，請核對補充內容並改用鍵盤輸入。');
+      voiceHint(note.form, '語音輸入失敗，請核對補充內容並改用鍵盤輸入。');
+    };
+    const interrupt = () => {
+      const interrupted = rec;
+      failed();
+      try { interrupted?.abort?.(); } catch { /* 辨識服務已中斷，畫面已恢復。 */ }
     };
     mic.hidden = false;
     mic.addEventListener('click', () => {
       if (rec) {
         mic.disabled = true; // stop 後仍可能送來最後一段文字，等 end 才開放送出。
-        try { rec.stop(); } catch {
-          const interrupted = rec;
-          failed();
-          interrupted?.abort?.();
-        }
+        // 有些辨識服務中斷後不再送 end，不能讓所有表單一直無法送出。
+        stopTimer = setTimeout(interrupt, 10000);
+        try { rec.stop(); } catch { interrupt(); }
         return;
       }
       try {
+        clearVoiceHints();
         rec = new Recognition();
         rec.lang = 'zh-TW';
         rec.continuous = true;
@@ -191,7 +212,7 @@
           for (let i = ev.resultIndex; i < ev.results.length; i++) {
             if (ev.results[i].isFinal) said += ev.results[i][0].transcript;
           }
-          if (said.trim()) note.value = (note.value ? note.value.trimEnd() + ' ' : '') + said.trim();
+          if (said.trim()) note.value += (/\S$/.test(note.value) ? ' ' : '') + said.trim();
         };
         rec.onerror = failed;
         rec.onend = finish;
@@ -227,13 +248,13 @@
 
   async function checkUnconfirmed(state) {
     const waiting = document.querySelectorAll('form[data-unconfirmed]');
-    if (!waiting.length || pill.disabled) return;
+    if (!waiting.length || pill.disabled || rec) return;
     // 原請求可能晚於第一次核對才寫入。版本不變時開放重試，不重複下載整頁。
     const version = JSON.stringify(queuePage ? [state.pending_ids, state.med_progress] : state.cases.map(c => c.sig));
     if ([...waiting].every(f => f.dataset.unconfirmed === version)) return;
     for (const form of waiting) markUnconfirmed(form);
     const page = await loadPage();
-    if (pill.disabled) return;
+    if (pill.disabled || rec) return; // 錄音結束前，不能把停止錄音的按鈕鎖住。
     for (const form of waiting) {
       if (!form.isConnected || form.hasAttribute('data-stale')) continue;
       // 核對送出對象及隱藏欄位，包含用藥進度、醫囑版本、提醒編號或示範世代。
@@ -262,7 +283,7 @@
   }
 
   pill.addEventListener('click', async () => {
-    if (rec) return formError(orderForm, voiceHint);
+    if (rec) return voiceHint(orderForm);
     if (orderEdited() && !confirm('更新頁面會放棄未儲存的醫囑。要繼續嗎？')) return;
     if (!queuePage) return go(location.href);
     // 只在本頁保留人工輸入。醫囑更新後草稿會換 id，不能把舊回覆套到新的醫囑。

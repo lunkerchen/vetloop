@@ -4,7 +4,7 @@
   const caseId = app.dataset.caseId;
   const $ = (id) => document.getElementById(id);
   const chat = $('chat'), list = $('messages'), typing = $('typing'), toast = $('toast');
-  const sync = $('sync-status');
+  const sync = $('sync-status'), photoError = $('photo-error');
   const input = $('text'), sendBtn = $('send'), fileInput = $('file'), demoBtn = $('demo-photo');
   const POLL_MS = 1500;
   const POST_TIMEOUT_MS = 240000; // 後端同步呼叫 LLM，最壞情況照片加抽欄位各重試一次；POST 不自動重送，免得訊息重複
@@ -17,7 +17,8 @@
   let checkingAction = false;
   let composerGen = app.dataset.caseGen;
   let attached = null;  // 選好、還沒送的照片 File
-  let attachmentVersion = 0;
+  let demoRequest = null;
+  const demoLabel = demoBtn.textContent;
   let lastSig = '';
   let pollId = 0, appliedPoll = 0; // 慢回來的舊輪詢不能蓋掉較新的結果或本頁的送出
   let stick = true;     // 內容變長（例如照片載入）時是否維持捲在最底
@@ -200,7 +201,7 @@
   function syncEmptyComposer() {
     if (input.value || attached) return;
     retry = null;
-    if (state) composerGen = state.case.gen;
+    if (state && !demoRequest) composerGen = state.case.gen;
   }
 
   function update(next) {
@@ -236,15 +237,17 @@
   }
 
   // ---- 送出 ----
-  function setBusy(busy) {
-    sending = busy;
-    for (const e of [input, sendBtn, demoBtn, $('attach-btn')]) e.disabled = busy;
+  function updateControls() {
+    input.disabled = $('attach-btn').disabled = sending;
+    sendBtn.disabled = demoBtn.disabled = sending || !!demoRequest;
+    demoBtn.textContent = demoRequest ? '載入照片中…' : demoLabel;
   }
 
   // 先把飼主泡泡畫上去並顯示「輸入中…」，等後端（同步呼叫 LLM）回來再換成真資料
   async function run(pendingMsg, request, onError) {
     toast.hidden = true;
-    setBusy(true);
+    sending = true;
+    updateControls();
     appliedPoll = pollId;
     pending.push(pendingMsg);
     lastSig = '';
@@ -291,7 +294,8 @@
       sync.hidden = false;
     }
     lastSig = '';
-    setBusy(false);
+    sending = false;
+    updateControls();
     if (next) update(next); else renderChat();
     // 在動作按鈕連按 Enter，不能把焦點帶回還沒寫完的原稿。
     if (received && !input.value && !attached) input.focus();
@@ -299,7 +303,9 @@
   }
 
   function setAttachment(file) {
-    attachmentVersion++;
+    demoRequest = null;
+    photoError.hidden = true;
+    updateControls();
     if (retry && retry.file !== file) retry = null;
     const thumb = $('attach-thumb');
     if (attached) URL.revokeObjectURL(thumb.src);
@@ -313,7 +319,7 @@
 
   async function send(file = attached) {
     const text = input.value.trim();
-    if (sending || (!text && !file)) return;
+    if (sending || demoRequest || (!text && !file)) return;
     if (state && composerGen !== state.case.gen) {
       if (!confirm('示範案例已重設，確定要將這則內容傳到目前的案例嗎？')) return;
       composerGen = state.case.gen;
@@ -353,7 +359,7 @@
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
   input.addEventListener('input', syncEmptyComposer);
   addEventListener('beforeunload', e => {
-    if (!sending && !input.value.trim() && !attached) return;
+    if (!sending && !input.value.trim() && !attached && !demoRequest) return;
     e.preventDefault();
     e.returnValue = true;
   });
@@ -363,24 +369,32 @@
   });
   $('attach-btn').addEventListener('click', () => fileInput.click());
   fileInput.addEventListener('change', () => {
-    setAttachment(fileInput.files[0] || null);
+    if (fileInput.files[0]) setAttachment(fileInput.files[0]);
     fileInput.value = '';
   });
   $('attach-remove').addEventListener('click', () => setAttachment(null));
 
   // 錄影用：不用從檔案選，直接把示範照片放進附件，再按送出
   demoBtn.addEventListener('click', async () => {
-    if (sending) return;
-    const version = ++attachmentVersion;
+    if (sending || demoRequest) return;
+    // 換圖期間不能送出前一張。手選或移除附件後，較晚完成的下載一律略過。
+    const signal = AbortSignal.timeout(5000);
+    demoRequest = signal;
+    photoError.hidden = true;
+    updateControls();
     try {
-      const res = await fetch('/static/demo/vomit.png', { signal: AbortSignal.timeout(5000) });
+      const res = await fetch('/static/demo/vomit.png', { signal });
       if (!res.ok) throw new Error();
       const blob = await res.blob();
-      if (version !== attachmentVersion || sending) return;
-      toast.hidden = true;
+      if (demoRequest !== signal) return;
       setAttachment(new File([blob], 'vomit.png', { type: 'image/png' }));
     } catch {
-      if (version === attachmentVersion) showToast('讀不到示範照片');
+      if (demoRequest !== signal) return;
+      demoRequest = null;
+      updateControls();
+      syncEmptyComposer();
+      photoError.textContent = attached ? '讀不到示範照片，已保留原本的附件，請確認後再送出。' : '讀不到示範照片';
+      photoError.hidden = false;
     }
   });
 

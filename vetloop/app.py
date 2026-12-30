@@ -301,7 +301,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.errorhandler(ValueError)
     def bad_request(e):
-        if isinstance(e, flows.StaleDraft):
+        if isinstance(e, flows.StaleForm) or (request.endpoint == "post_order" and isinstance(e, flows.StaleCase)):
             return jsonify(error=str(e), stale=True), 400
         return _error(str(e), 400)
 
@@ -498,7 +498,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         conn.execute("BEGIN IMMEDIATE")
         if expected is not None and expected != get_case(conn, 1)["gen"]:
             conn.rollback()
-            raise ValueError("示範資料已經重設，請重新整理後再操作。")
+            raise flows.StaleForm("示範資料已經重設，請重新整理後再操作。")
         old_files = [f for f in current_app.config["UPLOAD_DIR"].glob("*") if UPLOAD_NAME.fullmatch(f.name)]
         db.reset_demo(conn)
         for f in old_files:

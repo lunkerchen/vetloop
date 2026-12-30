@@ -132,7 +132,11 @@ class StaleCase(ValueError):
     """等 AI 的時候 Demo 被重設了：這個請求屬於舊案例，結果整個丟掉。"""
 
 
-class StaleDraft(ValueError):
+class StaleForm(ValueError):
+    """院方表單已失效，保留輸入供核對，不能重送。"""
+
+
+class StaleDraft(StaleForm):
     """草稿或用藥進度已改變，必須更新後重新核對。"""
 
 
@@ -660,7 +664,7 @@ def save_order(conn, case_id, order, *, expected_version=None) -> int:
         case = _case(conn, case_id)
         plan = latest_plan(conn, case_id)
         if expected_version is not None and expected_version != order_version(case, plan and plan["id"]):
-            raise ValueError("醫囑已更新，這次修改未儲存。請先保留輸入內容，再重新整理並核對最新醫囑。")
+            raise StaleForm("醫囑已更新，這次修改未儲存。請先保留輸入內容，再重新整理並核對最新醫囑。")
         revising = case["status"] == "in_care"
         if revising:
             conn.execute("UPDATE cases SET revision_json = ? WHERE id = ?", (order_text, case_id))
@@ -676,7 +680,7 @@ def save_order(conn, case_id, order, *, expected_version=None) -> int:
         changed = conn.execute("UPDATE drafts SET body = ?, flags = ? WHERE id = ? AND status = 'pending'",
                                (body, _j(flags), draft_id)).rowcount
         if changed != 1:
-            raise ValueError("醫囑已經被更新，請以畫面上最新的版本為準")
+            raise StaleForm("醫囑已經被更新，請以畫面上最新的版本為準")
         return draft_id
 
 
@@ -950,6 +954,6 @@ def fast_forward(conn, case_id, *, expected_id=None) -> bool:
         if expected_id is not None:
             # 舊按鈕不能把下一次提醒也提前送出。_send_reminder 會在寫入時再次確認還沒送過。
             if not pending or str(pending[0]["id"]) != expected_id or not _send_reminder(conn, pending[0], _now()):
-                raise ValueError("提醒已更新，請重新整理後確認下一則提醒。")
+                raise StaleForm("提醒已更新，請重新整理後確認下一則提醒。")
             return True
         return any(_send_reminder(conn, r, _now()) for r in pending)
