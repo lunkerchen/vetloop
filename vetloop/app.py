@@ -56,8 +56,16 @@ def _read_snapshot(view):
     return read
 
 
-def _fmt(iso, pattern):
-    return datetime.fromisoformat(iso).astimezone(db.TZ).strftime(pattern) if iso else ""
+def _time_parts(iso):
+    if not iso:
+        return "", ""
+    local = datetime.fromisoformat(iso).astimezone(db.TZ)
+    return local.date().isoformat().replace("-", "/"), f"{local.hour:02d}:{local.minute:02d}"
+
+
+def _short_time(iso):
+    date, clock = _time_parts(iso)
+    return f"{date[5:]} {clock}" if date else ""
 
 
 def get_case(conn, case_id):
@@ -86,17 +94,19 @@ def case_state(conn, case_id) -> dict:
     """
     case = get_case(conn, case_id)
     fields = json.loads(case["fields"] or "{}")
-    messages = [{
-        "id": m["id"], "sender": m["sender"], "text": m["text"],
-        "date": _fmt(m["created_at"], "%Y/%m/%d"), "time": _fmt(m["created_at"], "%H:%M"),
-        "image": url_for("uploads", name=m["image"]) if m["image"] else None,
-        "actions": json.loads(m["actions"] or "[]"),
-    } for m in conn.execute("SELECT * FROM messages WHERE case_id = ? ORDER BY id", (case_id,))]
+    messages = []
+    for m in conn.execute("SELECT * FROM messages WHERE case_id = ? ORDER BY id", (case_id,)):
+        date, clock = _time_parts(m["created_at"])
+        messages.append({
+            "id": m["id"], "sender": m["sender"], "text": m["text"], "date": date, "time": clock,
+            "image": url_for("uploads", name=m["image"]) if m["image"] else None,
+            "actions": json.loads(m["actions"] or "[]"),
+        })
     reminders = [{
         "id": r["id"], "kind": r["kind"], "kind_label": KIND_LABELS.get(r["kind"], r["kind"]),
-        "due_at": r["due_at"], "due": _fmt(r["due_at"], "%m/%d %H:%M"), "text": r["text"],
-        "sent_at": r["sent_at"], "sent": _fmt(r["sent_at"], "%m/%d %H:%M"),
-        "acked_at": r["acked_at"], "acked": _fmt(r["acked_at"], "%H:%M"),
+        "due_at": r["due_at"], "due": _short_time(r["due_at"]), "text": r["text"],
+        "sent_at": r["sent_at"], "sent": _short_time(r["sent_at"]),
+        "acked_at": r["acked_at"], "acked": _time_parts(r["acked_at"])[1],
     } for r in conn.execute("SELECT * FROM reminders WHERE case_id = ? ORDER BY due_at, id", (case_id,))]
     photos = [m["image"] for m in messages if m["image"]]
     return {
@@ -156,7 +166,7 @@ def alerts_state(conn) -> dict:
         "SELECT * FROM alerts WHERE seen = 0 OR id IN (SELECT id FROM alerts ORDER BY id DESC LIMIT 20)"
         " ORDER BY seen, id DESC").fetchall()
     alerts = [{"id": a["id"], "case_id": a["case_id"], "text": a["text"],
-               "time": _fmt(a["created_at"], "%m/%d %H:%M"), "seen": bool(a["seen"])} for a in rows]
+               "time": _short_time(a["created_at"]), "seen": bool(a["seen"])} for a in rows]
     return {"alerts": alerts, "unseen": sum(not a["seen"] for a in alerts)}
 
 
@@ -174,7 +184,7 @@ def clinic_state(conn) -> dict:
         " ORDER BY c.id")
     cases = [{"id": c["id"], "pet_name": c["pet_name"], "status": c["status"],
               "status_label": clinic_status_label(c["status"], c["revision_json"]),
-              "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—",
+              "last": _short_time(c["last_at"]) or "—",
               "sig": clinic_sig(flows.order_version(c, c["plan_id"]), c["message_id"], c["ready"], c["provisional"])}
              for c in rows]
     ids = pending_stats(conn)
@@ -201,15 +211,15 @@ def _save_image(ext, data) -> Path:
     return path
 
 
-def _new_message(conn, case, text, ext, data):
-    request_id = request.form.get("request_id")
-    if request_id is None:  # 舊版表單沒有傳送識別碼
+def _new_request(conn, case, params, parts, data=b""):
+    if "request_id" not in params:  # 舊版表單沒有傳送識別碼
         return True
-    if not re.fullmatch(r"[0-9a-f]{32}", request_id):
+    request_id = params["request_id"]
+    if not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id):
         raise ValueError("傳送識別碼格式錯誤")
-    if request.form.get("case_gen") != case["gen"]:
+    if params.get("case_gen") != case["gen"]:
         raise ValueError("示範案例已重設，請確認目前的案例後再傳送。")
-    fingerprint = hashlib.sha256(json.dumps([text, ext]).encode())
+    fingerprint = hashlib.sha256(json.dumps(parts).encode())
     fingerprint.update(data)
     key = (case["id"], request_id)
     previous = conn.execute("SELECT fingerprint FROM message_requests WHERE case_id = ? AND request_id = ?", key).fetchone()
@@ -297,7 +307,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.template_filter("hm")
     def hm(iso):
-        return _fmt(iso, "%H:%M")
+        return _time_parts(iso)[1]
 
     def render_clinic(template, **context):
         pending = len(context["drafts"]) if "drafts" in context else len(pending_stats(get_db()))
@@ -343,7 +353,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         ext, data = _read_image(image) if image else ("", b"")
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            if _new_message(conn, get_case(conn, case_id), text, ext, data):
+            if _new_request(conn, get_case(conn, case_id), request.form, [text, ext], data):
                 path = _save_image(ext, data) if image else None
                 flows.owner_message(conn, case_id, text, str(path) if path else None)
         return post_result(case_id)
@@ -353,7 +363,14 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         conn = get_db()
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
-        flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"), prompt_id=data.get("prompt_id"))
+        action, reminder, prompt = data.get("action"), data.get("reminder_id"), data.get("prompt_id")
+        with conn:
+            fresh = True
+            if "request_id" in data:
+                conn.execute("BEGIN IMMEDIATE")
+                fresh = _new_request(conn, get_case(conn, case_id), data, ["action", action, reminder, prompt])
+            if fresh:
+                flows.owner_action(conn, case_id, action, reminder, prompt_id=prompt)
         return post_result(case_id)
 
     @app.get("/uploads/<name>")
@@ -389,7 +406,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             "SELECT c.*, (SELECT created_at FROM messages WHERE case_id = c.id ORDER BY id DESC LIMIT 1) AS last_at"
             " FROM cases c ORDER BY c.id").fetchall()
         rows = [{**dict(c), "status_label": clinic_status_label(c["status"], c["revision_json"]),
-                 "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—"} for c in cases]
+                 "last": _short_time(c["last_at"]) or "—"} for c in cases]
         return render_clinic("clinic.html", cases=rows, boot=alerts_state(conn))
 
     @app.get("/clinic/case/<int:case_id>")
@@ -408,10 +425,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
                 # 從該次提醒取藥名與時機，不能拿後來換過的醫囑替舊回報加標籤。
                 text = reminder["text"].removesuffix(f"（{case['vet_name']}醫囑）\n{SHORT_NOTE}")
                 reminder["kind_label"] = text.partition("：")[2] or text
-                reminder["acked"] = _fmt(reminder["acked_at"], "%m/%d %H:%M")
+                reminder["acked"] = _short_time(reminder["acked_at"])
         # 計畫左邊的「醫囑原文」要是產生這份草稿的那一版：照護中的新版計畫對的是 revision，不是現行醫囑
         plan = {**dict(plan), "ready": plan["body"] is not None,
-                "flags": json.loads(plan["flags"] or "[]"), "sent": _fmt(plan["sent_at"], "%m/%d %H:%M"),
+                "flags": json.loads(plan["flags"] or "[]"), "sent": _short_time(plan["sent_at"]),
                 "order": json.loads(plan["order_json"]) if plan["order_json"] else order} if plan else None
         return render_clinic(
             "clinic_case.html", case=case, state=state, plan=plan, field_labels=flows.FIELD_LABELS,
@@ -490,7 +507,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             f"   AND created_at <= d.created_at AND text NOT IN ({','.join('?' * len(labels))})"
             "   ORDER BY id DESC LIMIT 1))"
             " WHERE d.status = 'pending' AND d.kind != 'plan' AND d.body IS NOT NULL ORDER BY d.id", labels).fetchall()
-        drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"), "time": _fmt(r["created_at"], "%m/%d %H:%M")}
+        drafts = [{**dict(r), "flags": json.loads(r["flags"] or "[]"), "time": _short_time(r["created_at"])}
                   for r in rows]
         return render_clinic("queue.html", drafts=drafts, short_note=SHORT_NOTE)
 

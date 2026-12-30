@@ -70,7 +70,7 @@ tr:last-child td { border-bottom: 0; }
 .alert-empty { padding: 28px 0; color: var(--muted); text-align: center; }
 .alert-item { display: grid; grid-template-columns: 1fr auto; gap: 6px 14px; margin-top: 12px; padding: 16px 18px; border-radius: 12px; background: var(--soft); }
 .alert-item time { color: var(--muted); font-size: 15px; }
-.alert-item .alert-text { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.alert-item .alert-text { grid-column: 1 / -1; white-space: pre-wrap; overflow-wrap: anywhere; }
 .alert-item.new { background: var(--red); color: #fff; font-size: 21px; font-weight: 700; }
 .alert-item.new time { color: rgba(255, 255, 255, .85); }
 .alert-item .alert-actions { grid-column: 1 / -1; display: flex; gap: 10px; }

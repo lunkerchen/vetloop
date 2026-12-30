@@ -474,7 +474,8 @@ def _in_care(conn, case, text):
 
 def owner_action(conn, case_id, action, reminder_id=None, *, prompt_id=None):
     with conn:
-        _begin(conn)  # 檢查與回報要在同一筆交易，兩個視窗同時按「已餵」也只記一次
+        if not conn.in_transaction:  # 回條和操作必須一起提交，失敗時也要一起復原
+            _begin(conn)
         case = _case(conn, case_id)
         if action not in ACTIONS:
             raise ValueError(f"未知的操作：{action}")

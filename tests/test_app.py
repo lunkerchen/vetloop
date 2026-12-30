@@ -477,6 +477,18 @@ class ErrorAndPageTest(AppTest):
                 fields = json.loads(self.sql("SELECT summary FROM cases WHERE id = ?", (case_id,))[0][0])["fields"]
                 self.assertEqual((fields["onset"], fields["appetite"]), ("前天開始", "食慾很差"))
 
+    def test_case_time_fields_keep_leap_day_offset_and_missing_values(self):
+        stamp = "2024-02-28T11:04:59.875-05:00"
+        for value in [stamp, None, ""]:
+            self.sql_write("INSERT INTO messages(case_id,sender,text,created_at) VALUES(1,'owner','回報',?)", (value,))
+        self.sql_write("INSERT INTO reminders(case_id,kind,due_at,sent_at,acked_at) VALUES(1,'med',?,?,?)",
+                       (stamp, None, "2024-02-29T16:02:00Z"))
+        state = self.state()
+        self.assertEqual([(m["date"], m["time"]) for m in state["messages"]],
+                         [("2024/02/29", "00:04"), ("", ""), ("", "")])
+        r = state["reminders"][0]
+        self.assertEqual((r["due"], r["sent"], r["acked"]), ("02/29 00:04", "", "00:02"))
+
     def test_phone_and_clinic_keep_taipei_dates_across_midnight_and_new_year(self):
         for text, at in [("先前的回報", "2026-12-31T15:59:00+00:00"),
                          ("新一年的回報", "2026-12-31T16:00:00+00:00"),
@@ -1368,6 +1380,77 @@ class MessageRetryTest(AppTest):
         self.assertEqual(rejected.status_code, 400)
         self.assertIn("error", rejected.get_json())
         self.assertIn("messages", self.say("後續回報").get_json())
+
+    def test_ack_retry_is_bound_to_one_reminder_and_one_report(self):
+        self.reach_in_care()
+        self.sql_write("UPDATE reminders SET sent_at = due_at WHERE kind = 'med'")
+        first, other = self.sql("SELECT id FROM reminders WHERE kind = 'med' ORDER BY id LIMIT 2")
+        url = "/api/case/1/action"
+        command = {"action": "ack", "reminder_id": first["id"], "request_id": "e" * 32, "case_gen": self.gen}
+        self.assertEqual(self.client.post(url, json=command).status_code, 200)
+        reply = self.client.post(url, json=command, headers={"Prefer": "return=minimal"})
+        self.assertEqual((reply.status_code, reply.get_json()), (200, {"ok": True}))
+        self.assertEqual(self.client.post(url, json={**command, "reminder_id": other["id"]}).status_code, 400)
+        self.assertEqual(self.act("ack", first["id"]).status_code, 400)
+        self.assertEqual([m["text"] for m in self.state()["messages"]].count("已餵"), 1)
+        self.assertEqual([r["id"] for r in self.state()["reminders"] if r["acked_at"]], [first["id"]])
+
+    def test_simultaneous_problem_retries_write_one_prompt(self):
+        self.reach_in_care()
+        self.assertEqual(self.client.post("/clinic/case/1/fast-forward").status_code, 200)
+        button = self.state()["messages"][-1]
+        row = next(r for r in self.state()["reminders"] if r["kind"] == "med" and r["sent_at"])
+        command = {"action": "problem", "request_id": "b" * 32, "case_gen": self.gen,
+                   "prompt_id": button["id"], "reminder_id": row["id"]}
+        barrier = threading.Barrier(4, timeout=5)
+
+        def retry(_):
+            client = self.app.test_client()
+            barrier.wait()
+            result = client.post("/api/case/1/action", json=command, headers={"Prefer": "return=minimal"})
+            self.assertEqual((result.status_code, result.get_json()), (200, {"ok": True}))
+
+        self.run_threads(retry, 4)
+        texts = [m["text"] for m in self.state()["messages"]]
+        self.assertEqual(texts.count("有問題"), 1)
+        self.assertEqual(texts.count("請直接描述狀況，我會轉給醫師。"), 1)
+        self.assertEqual(self.client.post("/api/case/1/action", json={**command, "action": "ack"}).status_code, 400)
+        self.assertFalse(any(r["acked_at"] for r in self.state()["reminders"]))
+        self.assertEqual(self.client.post("/api/case/1/action", json={**command, "request_id": "c" * 32}).status_code, 200)
+        self.assertEqual([m["text"] for m in self.state()["messages"]].count("有問題"), 2)
+
+    def test_action_receipt_survives_restart_and_does_not_consume_failed_attempts(self):
+        self.use(extract=extract(FULL_FIELDS), summary=SUMMARY)
+        prompt = self.say(ALL_SAID).get_json()["messages"][-1]
+        command = {"action": "confirm", "prompt_id": prompt["id"], "request_id": "c" * 32, "case_gen": self.gen}
+        url = "/api/case/1/action"
+        self.assertEqual(self.client.post(url, json={**command, "prompt_id": 0}).status_code, 400)
+        self.assertEqual(self.sql("SELECT * FROM message_requests"), [])
+        first = self.client.post(url, json=command)
+        self.assertEqual(first.status_code, 200)
+        restarted = create_app(self.db_path, start_ticker=False).test_client()
+        again = restarted.post(url, json=command)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again.get_json(), first.get_json())
+        self.assertEqual(self.fake.kinds(), ["extract", "summary"])
+        self.assertEqual(self.act("confirm").status_code, 400)
+
+    def test_edit_retries_reject_other_content_and_pre_reset_buttons(self):
+        self.use(extract=extract(FULL_FIELDS))
+        prompt = self.say(ALL_SAID).get_json()["messages"][-1]
+        url = "/api/case/1/action"
+        edit = {"action": "edit", "request_id": "a" * 32, "case_gen": self.gen, "prompt_id": prompt["id"]}
+        first = self.client.post(url, json=edit)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(self.client.post(url, json=edit).get_json(), first.get_json())
+        self.assertEqual(self.submit("不同的文字").status_code, 400)
+        self.assertEqual(self.client.post(url, json={**edit, "request_id": 123}).status_code, 400)
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.say(ALL_SAID)
+        updated = self.state()
+        old = {**edit, "prompt_id": updated["messages"][-1]["id"]}
+        self.assertEqual(self.client.post(url, json=old).status_code, 400)
+        self.assertEqual(self.state(), updated)
 
     def test_retry_after_lost_response_reuses_the_report_and_its_photo(self):
         self.reach_in_care()

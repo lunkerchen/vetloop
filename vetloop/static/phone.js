@@ -13,6 +13,8 @@
   let sending = false;  // 有 POST 在等 LLM：暫停輪詢，免得跟本地泡泡重複
   const pending = [];   // 送出中或已收件，讀到最新對話才移除
   let retry = null;
+  const actionRetries = new Map();
+  let checkingAction = false;
   let composerGen = app.dataset.caseGen;
   let attached = null;  // 選好、還沒送的照片 File
   let attachmentVersion = 0;
@@ -63,6 +65,7 @@
     return null;
   }
   function isLive(action, msg) {
+    if (checkingAction) return false;
     if (action.action === 'confirm' || action.action === 'edit') {
       return state.case.status === 'awaiting_confirm' && msg.id === lastConfirmId();
     }
@@ -202,6 +205,8 @@
 
   function update(next) {
     sync.hidden = true;
+    checkingAction = false;
+    if (state?.case.gen !== next.case.gen) actionRetries.clear();
     while (pending.length) removePending();
     state = next;
     syncEmptyComposer();
@@ -214,7 +219,7 @@
     const mine = ++pollId;
     try {
       // 有收件回條但對話尚未同步時要重讀，即使這是重試同一則訊息。
-      const tag = !pending.length && state?.etag;
+      const tag = !pending.length && !checkingAction && state?.etag;
       const next = await api(`/api/case/${caseId}`, tag ? { headers: { 'If-None-Match': tag } } : {});
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
@@ -223,7 +228,7 @@
     } catch {
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
-      if (pending.length) return;
+      if (pending.length || checkingAction) return;
       const message = state ? '對話未同步，正在重新連線…' : '無法載入對話，正在重新連線…';
       if (sync.textContent !== message) sync.textContent = message;
       sync.hidden = false;
@@ -273,13 +278,16 @@
       sync.hidden = true;
     }
     let next;
-    if (received) {
+    if (received || pendingMsg.action) {
       // POST 回程中可能已重設示範。重新讀取最新案例，失敗時也不能把收件成功誤判成待重送。
       try { next = await api(`/api/case/${caseId}`); }
       catch { /* 由輪詢繼續讀取，保留已收件的回報。 */ }
     }
-    if (!next && pending.length) {
-      sync.textContent = '已收件，正在重新同步對話…';
+    if (!received && pendingMsg.action) checkingAction = !next;
+    if (!next && (pending.length || checkingAction)) {
+      let status = checkingAction ? '操作結果尚未確認' : '已收件';
+      if (checkingAction && pending.length) status = '後續回報已收件，前一操作結果尚未確認';
+      sync.textContent = status + '，正在重新同步對話…';
       sync.hidden = false;
     }
     lastSig = '';
@@ -287,6 +295,7 @@
     if (next) update(next); else renderChat();
     // 在動作按鈕連按 Enter，不能把焦點帶回還沒寫完的原稿。
     if (received && !input.value && !attached) input.focus();
+    return received;
   }
 
   function setAttachment(file) {
@@ -328,11 +337,17 @@
 
   async function act(action, messageId) {
     if (sending) return;
-    await run({ text: action.label },
+    // 回應遺失時按鈕可能已經生效。同一格按鈕只有收到回條後才換識別碼。
+    const key = messageId + ':' + action.action;
+    const id = actionRetries.get(key) || crypto.randomUUID().replaceAll('-', '');
+    actionRetries.set(key, id);
+    const received = await run({ text: action.label, action: true },
       signal => api(`/api/case/${caseId}/action`, {
         method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: action.action, reminder_id: action.reminder_id ?? null, prompt_id: messageId }),
+        body: JSON.stringify({ action: action.action, reminder_id: action.reminder_id ?? null,
+          prompt_id: messageId, request_id: id, case_gen: state.case.gen }),
       }));
+    if (received) actionRetries.delete(key);
   }
 
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });

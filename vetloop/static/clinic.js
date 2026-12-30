@@ -334,12 +334,17 @@
     let alertSig = null;
 
     function alertItem(a) {
+      // 未讀通知的編號不重用。保留同一列，讓新通知插入時不會清掉送出中或重試的狀態。
+      const id = 'unseen-alert-' + a.id;
+      const current = document.getElementById(id);
+      if (!a.seen && current) return current;
       const item = el('div', `alert-item${a.seen ? '' : ' new'}`);
       const actions = el('div', 'alert-actions');
       const open = el('a', 'btn small', '開啟案例');
       open.href = `/clinic/case/${a.case_id}`;
       actions.append(open);
       if (!a.seen) {
+        item.id = id;
         const ok = el('button', 'btn small', '知道了');
         ok.type = 'button';
         ok.addEventListener('click', async () => {
