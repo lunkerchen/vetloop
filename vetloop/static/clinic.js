@@ -27,21 +27,31 @@
   function formError(form, message) {
     const box = $('.form-error', form);
     if (!box) { alert(message); return; }
-    const hint = $('.voice-hint', box);
+    const hints = box.querySelectorAll('.voice-hint, .length-hint');
     box.textContent = message;
-    if (message && hint) box.append(hint);
+    if (message) box.append(...hints);
     box.hidden = !message;
   }
 
   const orderForm = $('#order form');
   let rec = null;
-  // 語音提示與表單送達狀態各自清除，避免蓋掉仍需核對的回條。
-  function voiceHint(form, message = '請先結束語音輸入，等文字顯示並核對後再操作。') {
+  // 輸入提示與送達狀態各自清除，避免蓋掉仍需核對的回條。
+  function inputHint(form, kind, message) {
     const box = $('.form-error', form);
     if (!box) return alert(message);
-    $('.voice-hint', box)?.remove();
-    box.append(el('span', 'voice-hint', message));
+    $('.' + kind, box)?.remove();
+    box.append(el('span', kind, message));
     box.hidden = false;
+  }
+  function clearHints(selector) {
+    for (const hint of document.querySelectorAll(selector)) {
+      const box = hint.parentElement;
+      hint.remove();
+      box.hidden = !box.textContent;
+    }
+  }
+  function voiceHint(form, message = '請先結束語音輸入，等文字顯示並核對後再操作。') {
+    inputHint(form, 'voice-hint', message);
   }
   const orderValues = () => orderForm && new URLSearchParams(new FormData(orderForm)).toString();
   const originalOrder = orderValues();
@@ -106,6 +116,21 @@
     e.preventDefault();
     if (pill.disabled || form.inert || locked(form)) return;
     if (rec) return voiceHint(form);
+    // maxlength 會在貼上時截斷醫囑，也會把部分字元算兩次。
+    for (const field of form.querySelectorAll('[data-max-chars]')) {
+      const limit = Number(field.dataset.maxChars);
+      if ([...field.value.trim()].length <= limit) continue;
+      const label = field.labels[0].firstChild.textContent.trim();
+      const message = `${label}不可超過 ${limit} 字，請縮短後再送出。`;
+      inputHint(form, 'length-hint', message);
+      field.setCustomValidity(message);
+      field.addEventListener('input', () => {
+        field.setCustomValidity('');
+        clearHints('.length-hint');
+      }, { once: true });
+      field.reportValidity();
+      return;
+    }
     if (form !== orderForm && orderEdited() &&
         !confirm('醫囑還有未儲存的修改。繼續會放棄修改並依原計畫操作，確定繼續？')) return;
     if (form.dataset.confirm && !confirm(form.dataset.confirm)) return;
@@ -157,7 +182,11 @@
     });
     meds.addEventListener('click', (e) => {
       const remove = e.target.closest('[data-remove]');
-      if (remove && meds.children.length > 1) remove.closest('.med-row').remove();
+      if (remove && meds.children.length > 1) {
+        const row = remove.closest('.med-row');
+        if ($('[data-max-chars]:invalid', row)) clearHints('.length-hint');
+        row.remove();
+      }
     });
   }
 
@@ -166,13 +195,6 @@
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (mic && Recognition) {
     const note = $('#note');
-    const clearVoiceHints = () => {
-      for (const hint of document.querySelectorAll('.voice-hint')) {
-        const box = hint.parentElement;
-        hint.remove();
-        box.hidden = !box.textContent;
-      }
-    };
     let stopTimer;
     const finish = () => {
       clearTimeout(stopTimer);
@@ -181,7 +203,7 @@
       mic.disabled = false;
       mic.classList.remove('on');
       mic.setAttribute('aria-pressed', 'false');
-      clearVoiceHints();
+      clearHints('.voice-hint');
     };
     const failed = () => {
       finish();
@@ -202,7 +224,7 @@
         return;
       }
       try {
-        clearVoiceHints();
+        clearHints('.voice-hint');
         rec = new Recognition();
         rec.lang = 'zh-TW';
         rec.continuous = true;

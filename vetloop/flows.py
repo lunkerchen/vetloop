@@ -781,10 +781,10 @@ def _check_reply_meds(text, names):
 
 def _draft_text(value):
     # textarea 會統一換行符號，包含舊草稿裡的 CR 與 CRLF。
-    return (value or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    return (value or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def approve_draft(conn, draft_id, final_text, now=None, *, expected_progress=None):
+def approve_draft(conn, draft_id, final_text, now=None, *, expected_progress=None, expected_header=None):
     """獸醫核可：把（可能改過的）文字送給飼主。plan 草稿另外建提醒並進入照護中。"""
     draft = conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
     if draft is None:
@@ -794,36 +794,38 @@ def approve_draft(conn, draft_id, final_text, now=None, *, expected_progress=Non
     if draft["body"] is None:
         raise ValueError("這份草稿尚未完成，請稍後重新整理")
     final = _draft_text(final_text)
-    if not final:
+    trimmed = final.strip()
+    if not trimmed:
         raise ValueError("內容不可空白")
     case_id = draft["case_id"]
     case = _case(conn, case_id)
     if draft["kind"] == "plan" and not draft["order_json"]:
         raise ValueError("這份計畫沒有對應的醫囑")
     # 計畫和提醒都從同一份醫囑產生；改了計畫文字，提醒就會和飼主看到的計畫對不上
-    if draft["kind"] == "plan" and final != _draft_text(draft["body"]):
+    edited = trimmed != _draft_text(draft["body"]).strip()
+    if draft["kind"] == "plan" and edited:
         raise ValueError("照護計畫不能直接改字；用藥、飲食或回診要修改，請改醫囑重新產生計畫")
     checked = None
     if draft["kind"] != "plan":
         checked = _med_names_ever(conn, case_id)
-        _check_reply_meds(final, checked)
+        _check_reply_meds(trimmed, checked)
     with conn:
         _begin(conn)
         # 等鎖時另一個視窗可能剛核可首份醫囑，原本不認得的藥名要再檢查。
         if checked is not None and (current := _med_names_ever(conn, case_id)) != checked:
-            _check_reply_meds(final, current)
+            _check_reply_meds(trimmed, current)
         if draft["kind"] != "plan" and expected_progress is not None:
             if progress_key(med_progress(conn, _case(conn, case_id))) != expected_progress:
                 raise StaleDraft("用藥提醒紀錄已更新，回覆尚未送出。請按「有新動態」核對最新進度後再送出。")
-        _send_approved(conn, case, draft, final, _when(now))
+        _send_approved(conn, case, draft, final, edited, _when(now), expected_header)
 
 
-def _send_approved(conn, case, draft, final, now):
+def _send_approved(conn, case, draft, final, edited, now, expected_header):
     case_id, vet, draft_id = case["id"], case["vet_name"], draft["id"]
     # 條件式更新：兩個人同時核可時，只有一個會成功，另一個不能再送一次訊息
     changed = conn.execute(
         "UPDATE drafts SET status = 'sent', edited = ?, sent_at = ? WHERE id = ? AND status = 'pending'",
-        (int(final != _draft_text(draft["body"])), db.iso(now), draft_id)).rowcount
+        (int(edited), db.iso(now), draft_id)).rowcount
     if changed != 1:
         raise StaleDraft("這份草稿已經送出或作廢")
     if draft["kind"] == "plan":
@@ -856,11 +858,14 @@ def _send_approved(conn, case, draft, final, now):
                 conn.execute("UPDATE draft_sources SET draft_id = ? WHERE draft_id = ?", (new_id, row["id"]))
                 conn.execute("DELETE FROM drafts WHERE id = ?", (row["id"],))
         head = plan_header(vet, revising, cancelled)
-        _say(conn, case_id, "vet", f"{head}\n\n{final}\n\n{DISCLAIMER}", at=now)
+        # 等待核可時可能送完最後一則提醒。預覽改變就整筆回復，讓院方先看過新內容。
+        if expected_header is not None and expected_header != head:
+            raise StaleDraft("提醒已更新，計畫尚未送出。請按「有新動態」核對最新預覽。")
+        _say(conn, case_id, "vet", f"{head}\n\n{final.strip()}\n\n{DISCLAIMER}", at=now)
         _schedule_reminders(conn, case, json.loads(draft["order_json"]), now)
     else:
         # 回覆提到不在現行醫囑裡的藥：舊藥會讓飼主以為還要吃，還沒核可的新藥會和提醒對不上。在交易裡比對現行醫囑
-        retired, pending = _off_order_meds(conn, case_id, final)
+        retired, pending = _off_order_meds(conn, case_id, final.strip())
         if retired or pending:
             first_plan = not retired and _case(conn, case_id)["status"] == "ordered"
             if first_plan:

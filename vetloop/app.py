@@ -170,8 +170,13 @@ def alerts_state(conn) -> dict:
     return {"alerts": alerts, "unseen": sum(not a["seen"] for a in alerts)}
 
 
-def clinic_sig(version, message_id, plan_ready, provisional):
-    return f"{version}|{message_id or 0}|{int(bool(plan_ready))}|{int(bool(provisional))}"
+def _clinic_versions(case, message_id, plan_id, ready, provisional, interrupted):
+    version = flows.order_version(case, plan_id)
+    plan_stopped = not ready and ("plan", plan_id) in interrupted
+    summary_stopped = bool(provisional) and ("summary", case["gen"]) in interrupted
+    sig = f"{version}|{message_id or 0}|{int(bool(ready))}|{int(bool(provisional))}"
+    return dict(order_version=version, clinic_sig=sig + ("|interrupted" if plan_stopped or summary_stopped else ""),
+                plan_stopped=plan_stopped, summary_stopped=summary_stopped)
 
 
 def _queue_progress(conn):
@@ -181,7 +186,7 @@ def _queue_progress(conn):
     return {c["id"]: flows.med_progress(conn, c) for c in cases}
 
 
-def clinic_state(conn) -> dict:
+def clinic_state(conn, interrupted=()) -> dict:
     rows = conn.execute(
         "SELECT c.id, c.pet_name, c.status, c.gen, c.revision_json IS NOT NULL AS revision_json,"
         " m.id AS message_id, m.created_at AS last_at,"
@@ -192,7 +197,8 @@ def clinic_state(conn) -> dict:
     cases = [{"id": c["id"], "pet_name": c["pet_name"], "status": c["status"],
               "status_label": clinic_status_label(c["status"], c["revision_json"]),
               "last": _short_time(c["last_at"]) or "—",
-              "sig": clinic_sig(flows.order_version(c, c["plan_id"]), c["message_id"], c["ready"], c["provisional"])}
+              "sig": _clinic_versions(c, c["message_id"], c["plan_id"], c["ready"],
+                                      c["provisional"], interrupted)["clinic_sig"]}
              for c in rows]
     ids = pending_stats(conn)
     return {"cases": cases, "pending": len(ids), "last_pending_id": ids[-1] if ids else 0, "pending_ids": ids,
@@ -282,6 +288,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         if conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 0:
             db.reset_demo(conn)
         flows.recover_reports(conn)
+        # 單一服務重啟前的工作不會繼續執行。只記住未完成的案例世代與草稿編號，不改寫原稿。
+        interrupted = {tuple(row) for row in conn.execute(
+            "SELECT 'summary', gen FROM cases WHERE json_extract(summary, '$.provisional')"
+            " UNION ALL SELECT 'plan', id FROM drafts WHERE kind = 'plan' AND status = 'pending' AND body IS NULL")}
     finally:
         conn.close()
 
@@ -408,7 +418,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     @app.get("/api/clinic")
     @_read_snapshot
     def api_clinic():
-        return jsonify(clinic_state(get_db()))
+        return jsonify(clinic_state(get_db(), interrupted))
 
     @app.get("/clinic")
     @_read_snapshot
@@ -428,7 +438,6 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         state = case_state(conn, case_id)
         case = get_case(conn, case_id)
         plan = flows.latest_plan(conn, case_id)
-        version = flows.order_version(case, plan and plan["id"])
         order = json.loads(case["order_json"]) if case["order_json"] else None
         revision = json.loads(case["revision_json"]) if case["revision_json"] else None
         summary = _clinic_summary(case["summary"], state["messages"])
@@ -444,9 +453,10 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
                 "order": json.loads(plan["order_json"]) if plan["order_json"] else order} if plan else None
         return render_clinic(
             "clinic_case.html", case=case, state=state, plan=plan, field_labels=flows.FIELD_LABELS,
-            clinic_sig=clinic_sig(version, state["messages"][-1]["id"] if state["messages"] else 0,
-                                  plan and plan["ready"], summary and summary.get("provisional")),
-            order_version=version, blank_med=BLANK_MED,
+            **_clinic_versions(case, state["messages"][-1]["id"] if state["messages"] else 0,
+                               plan and plan["id"], plan and plan["ready"], summary and summary.get("provisional"),
+                               interrupted),
+            blank_med=BLANK_MED,
             summary=summary, order=order, revision=revision,
             reminder_slots={n: "、".join(f"{h:02d}:00" for h in hours) for n, hours in flows.REMINDER_SLOTS.items()},
             status_label=clinic_status_label(case["status"], revision), disclaimer=DISCLAIMER,
@@ -477,7 +487,9 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         draft = conn.execute("SELECT case_id, kind FROM drafts WHERE id = ?", (draft_id,)).fetchone()
         if draft is None:
             raise LookupError(f"找不到草稿 {draft_id}")
-        flows.approve_draft(conn, draft_id, _form_text("final_text"), expected_progress=request.form.get("med_progress"))
+        flows.approve_draft(conn, draft_id, _form_text("final_text"),
+                            expected_progress=request.form.get("med_progress"),
+                            expected_header=request.form.get("plan_header"))
         if draft["kind"] == "plan":
             return _ok(url_for("clinic_case", case_id=draft["case_id"]))
         return _ok(url_for("queue"))

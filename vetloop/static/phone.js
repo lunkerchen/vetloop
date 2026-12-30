@@ -320,6 +320,8 @@
   async function send(file = attached) {
     const text = input.value.trim();
     if (sending || demoRequest || (!text && !file)) return;
+    const limit = Number(input.dataset.maxChars);
+    if ([...text].length > limit) return showToast(`訊息不可超過 ${limit} 字，請縮短後再送出。`);
     if (state && composerGen !== state.case.gen) {
       if (!confirm('示範案例已重設，確定要將這則內容傳到目前的案例嗎？')) return;
       composerGen = state.case.gen;

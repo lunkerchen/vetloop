@@ -3,9 +3,9 @@
 {% set vet = case.vet_name %}
 {% macro med_row(m) %}
 <div class="med-row">
-  <label class="f-name">藥名<input name="med_name" value="{{ m.name }}" maxlength="200" autocomplete="off"></label>
+  <label class="f-name">藥名<input name="med_name" value="{{ m.name }}" data-max-chars="200" autocomplete="off"></label>
   <label class="f-times">每日次數<select name="med_times">{% for n in reminder_slots %}<option value="{{ n }}" {{ 'selected' if m.times_per_day == n }}>{{ n }} 次</option>{% endfor %}</select></label>
-  <label class="f-timing">時機<input name="med_timing" value="{{ m.timing }}" maxlength="200" placeholder="例如：飯後" autocomplete="off"></label>
+  <label class="f-timing">時機<input name="med_timing" value="{{ m.timing }}" data-max-chars="200" placeholder="例如：飯後" autocomplete="off"></label>
   <label class="f-days">天數<input type="number" name="med_days" min="1" max="60" value="{{ m.days }}"></label>
   <button type="button" class="icon-btn" data-remove title="移除這筆用藥" aria-label="移除這筆用藥">×</button>
 </div>
@@ -21,14 +21,14 @@
     <template id="med-tpl">{{ med_row(blank_med) }}</template>
     <button type="button" class="btn small" id="add-med">＋ 新增一筆用藥</button>
     <div class="f-row">
-      <label class="grow">飲食<input name="diet_text" value="{{ o.diet.text if o else '' }}" maxlength="200" autocomplete="off"></label>
+      <label class="grow">飲食<input name="diet_text" value="{{ o.diet.text if o else '' }}" data-max-chars="200" autocomplete="off"></label>
       <label class="narrow">飲食天數<input type="number" name="diet_days" min="0" max="60" value="{{ o.diet.days if o else 0 }}"></label>
       <label class="narrow">回診（幾天後）<input type="number" name="recheck_days" min="0" max="60" value="{{ o.recheck_days if o else 0 }}"></label>
     </div>
-    <label class="block">觀察重點<textarea name="watch" rows="2" maxlength="200">{{ o.watch if o else '' }}</textarea></label>
+    <label class="block">觀察重點<textarea name="watch" rows="2" data-max-chars="200">{{ o.watch if o else '' }}</textarea></label>
     <label class="block">補充
       <span class="with-mic">
-        <textarea name="note" id="note" rows="2" maxlength="200">{{ o.note if o else '' }}</textarea>
+        <textarea name="note" id="note" rows="2" data-max-chars="200">{{ o.note if o else '' }}</textarea>
         <button type="button" class="mic" id="mic" hidden aria-pressed="false" aria-label="用語音輸入補充" title="語音輸入（國語）">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
         </button>
@@ -54,7 +54,9 @@
   <section class="card" id="summary">
     <div class="card-head"><h2>問診摘要</h2><span class="tag-ai">AI 整理，供醫師參考</span></div>
     {% if summary %}
-    {% if summary.provisional %}
+    {% if summary_stopped %}
+    <p class="hint">摘要產生中斷，以下依已保存的問診欄位列出。請對照完整對話與照片。</p>
+    {% elif summary.provisional %}
     <p class="hint">AI 摘要尚未完成，以下依問診欄位列出。請對照完整對話與照片。</p>
     {% elif summary.fallback %}
     <p class="hint">AI 摘要未通過檢查或產生失敗，時間軸改用問診欄位。請對照完整對話與照片。</p>
@@ -109,8 +111,13 @@
 
   {% if plan and not plan.ready %}
   <section class="card wide" id="plan">
+    {% if plan_stopped %}
+    <h2>照護計畫產生中斷</h2>
+    <p>請先<a href="#order">核對已保存的醫囑</a>，再重新產生照護計畫。{% if revision %}核可前仍依原醫囑提醒。{% endif %}</p>
+    {% else %}
     <h2>照護計畫尚未完成</h2>
     <p>請稍候再更新頁面。若產生過程中斷，可在上方核對醫囑後重新產生。</p>
+    {% endif %}
   </section>
   {% elif plan %}
   <section class="card wide" id="plan">
@@ -129,6 +136,7 @@
         {% if plan.status == 'pending' %}
         <form action="{{ url_for('approve', draft_id=plan.id) }}" method="post" autocomplete="off" data-async data-busy="送出中…"
               {% if plan.flags %}data-confirm="護欄有 {{ plan.flags|length }} 項提醒，確定仍要核可並送出？"{% endif %}>
+          <input type="hidden" name="plan_header" value="{{ plan_header }}">
           <div class="msg-preview">
             <div class="preview-head">{{ plan_header }}</div>
             <textarea name="final_text" id="final-text" rows="{{ [plan.body.count('\n') + 3, 7]|max }}" readonly required>{{ plan.body }}</textarea>

@@ -421,6 +421,22 @@ class ErrorAndPageTest(AppTest):
         self.assertEqual(self.sql("SELECT edited FROM drafts WHERE id = ?", (plan,))[0]["edited"], 0)
         self.assertIn(text, self.state()["messages"][-1]["text"])
 
+    def test_reply_preserves_approved_spacing_without_counting_it_as_a_rewrite(self):
+        self.reach_in_care()
+        self.use(reply={**REPLY, "reply": "第一行\n\n第二行"})
+        self.say("今天的回報")
+        draft = self.draft_id(self.get_ok("/clinic/queue"))
+        url = f"/clinic/draft/{draft}/approve"
+        before = self.state()["messages"]
+        for invalid in (" \r\n\t", "  請先停藥  "):
+            self.assertEqual(self.client.post(url, data={"final_text": invalid}).status_code, 400)
+            self.assertEqual(self.state()["messages"], before)
+        text = "\n  第一行\n\n第二行  \n"
+        result = self.client.post(url, data={"final_text": text.replace("\n", "\r\n")})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.sql("SELECT edited FROM drafts WHERE id = ?", (draft,))[0]["edited"], 0)
+        self.assertTrue(self.state()["messages"][-1]["text"].startswith(text + "\n（王醫師已確認）"))
+
     def test_unedited_multiline_reply_is_not_marked_as_rewritten(self):
         self.reach_in_care()
         self.use(reply={**REPLY, "reply": "收到。\r謝謝您。\r\n請保持聯絡。"})
@@ -667,6 +683,36 @@ class ErrorAndPageTest(AppTest):
             with self.subTest(url=url):
                 r = getattr(self.client, method)(url, data={"text": "hi", "final_text": "hi"})
                 self.assertEqual(r.status_code, 404)
+
+    def test_form_limits_keep_the_last_character_for_validation(self):
+        self.reach_submitted()
+        self.use(steps=STEPS)
+        phone = self.get_ok("/phone/1")
+        clinic = self.get_ok("/clinic/case/1")
+        for name in ("med_name", "med_timing", "diet_text", "watch", "note"):
+            with self.subTest(name=name):
+                fields = re.findall(rf'<(?:input|textarea) [^>]*name="{name}"[^>]*>', clinic)
+                self.assertEqual(len(fields), 2 if name.startswith("med_") else 1)  # 含新增用藥的模板
+                for field in fields:
+                    self.assertNotIn("maxlength", field)
+                    self.assertIn('data-max-chars="200"', field)
+                form = {**ORDER_FORM, name: "觀" * 198 + "不可停"}
+                response = self.client.post("/clinic/case/1/order", data=form)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("200", response.get_json()["error"])
+        self.assertFalse(self.sql("SELECT id FROM drafts"))
+        boundary = "觀" * 196 + "😺不可停"
+        response = self.client.post("/clinic/case/1/order", data={**ORDER_FORM, "note": boundary})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(boundary, self.get_ok("/clinic/case/1"))
+        owner_input = re.search(r'<input [^>]*id="text"[^>]*>', phone).group(0)
+        self.assertNotIn("maxlength", owner_input)
+        self.assertIn('data-max-chars="500"', owner_input)
+
+    def test_clinic_state_can_still_be_read_without_a_request(self):
+        conn = db.connect(self.db_path)
+        self.addCleanup(conn.close)
+        self.assertEqual(app_module.clinic_state(conn), self.client.get("/api/clinic").get_json())
 
     def test_value_errors_are_400_with_message(self):
         self.assertEqual(self.act("confirm").status_code, 400)  # 還沒到待確認
@@ -1237,6 +1283,44 @@ class ReviseOrderAppTest(AppTest):
         html = self.get_ok("/clinic/case/2")
         self.assertIn("送出醫囑，產生照護計畫", html)
         self.assertIsNone(self.revise_details(html))
+
+    def test_revision_rechecks_preview_when_last_reminder_is_sent_while_waiting_for_lock(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("再回報一次")
+        self.revise()
+        self.sql_write("UPDATE reminders SET sent_at = due_at WHERE kind = 'med'")
+        old = self.get_ok("/clinic/case/1")
+        plan = self.draft_id(old)
+        url = f"/clinic/draft/{plan}/approve"
+        queue = self.get_ok("/clinic/queue")
+        before = self.state()
+        original = flows._begin
+
+        def approval(page):
+            header = dict(re.findall(r'name="(plan_header)" value="([^"]*)"', page))
+            return self.client.post(url, data={**header, "final_text": self.plan_body(plan)})
+
+        def send_last(conn):
+            with mock.patch.object(flows, "_begin", original):
+                response = self.app.test_client().post("/clinic/case/1/fast-forward")
+                self.assertEqual(response.status_code, 200)
+            original(conn)
+
+        self.assertIn("還沒送出的提醒已取消", old)
+        with mock.patch.object(flows, "_begin", send_last):
+            stale = approval(old)
+        self.assertEqual(stale.status_code, 400)
+        self.assertTrue(stale.get_json()["stale"])
+        self.assertEqual(self.draft_id(self.get_ok("/clinic/queue")), self.draft_id(queue))
+        self.assertEqual(len(self.state()["messages"]), len(before["messages"]) + 1)
+        self.assertEqual(len(self.state()["reminders"]), len(before["reminders"]))
+        fresh = self.get_ok("/clinic/case/1")
+        self.assertEqual(self.draft_id(fresh), plan)
+        preview = re.search(r'<div class="preview-head">(.*?)</div>', fresh).group(1)
+        self.assertNotIn("取消", preview)
+        self.assertEqual(approval(fresh).status_code, 200)
+        self.assertEqual(self.state()["messages"][-1]["text"].split("\n\n")[0], preview)
 
     def test_revision_preview_matches_delivery_when_all_old_reminders_were_sent(self):
         self.reach_in_care()
@@ -1895,6 +1979,73 @@ class InterruptionTest(AppTest):
     def restart(self):
         self.app = create_app(self.db_path, start_ticker=False)
         self.client = self.app.test_client()
+
+    def case_signature(self):
+        html = self.get_ok("/clinic/case/1")
+        sig = self.client.get("/api/clinic").get_json()["cases"][0]["sig"]
+        self.assertIn(f'data-sig="{sig}"', html)
+        return sig
+
+    def test_restarted_summary_explains_interruption_without_changing_receipt(self):
+        self.use(extract=extract(FULL_FIELDS), photo={"description": "一張照片"}, summary=self.interrupt)
+        photo = self.say(ALL_SAID, image=True).get_json()["photo"]
+        with self.assertRaises(SystemExit):
+            self.act("confirm")
+        waiting = self.case_signature()
+        self.assertIn("AI 摘要尚未完成", self.get_ok("/clinic/case/1"))
+        before = self.state()
+        original = self.sql("SELECT summary FROM cases WHERE id = 1")[0][0]
+        self.restart()
+        html = self.get_ok("/clinic/case/1")
+        self.assertIn("摘要產生中斷", html)
+        self.assertNotIn("AI 摘要尚未完成", html)
+        self.assertIn(photo, html)
+        self.assertIn("吐了三次", html)
+        recovered = self.case_signature()
+        self.assertNotEqual(waiting, recovered)
+        self.restart()
+        self.assertEqual(self.case_signature(), recovered)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0], original)
+        self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+        self.say(ALL_SAID)
+        with self.assertRaises(SystemExit):
+            self.act("confirm")
+        self.assertIn("AI 摘要尚未完成", self.get_ok("/clinic/case/1"))
+
+    def test_restarted_first_and_revised_plans_require_manual_regeneration(self):
+        for revising in (False, True):
+            with self.subTest(revising=revising):
+                self.assertEqual(self.client.post("/clinic/reset").status_code, 200)
+                if revising:
+                    self.reach_in_care()
+                else:
+                    self.reach_submitted()
+                self.use(steps=self.interrupt)
+                with self.assertRaises(SystemExit):
+                    self.client.post("/clinic/case/1/order", data=REVISED_FORM)
+                waiting = self.case_signature()
+                self.assertIn("照護計畫尚未完成", self.get_ok("/clinic/case/1"))
+                before = self.state()
+                draft = self.sql("SELECT * FROM drafts WHERE kind='plan' AND status='pending'")[0]
+                self.restart()
+                html = self.get_ok("/clinic/case/1")
+                self.assertIn("照護計畫產生中斷", html)
+                self.assertNotIn("請稍候再更新頁面", html)
+                self.assertNotIn("/approve", html)
+                self.assertIn(REVISED_FORM["med_name"], html)
+                self.assertNotEqual(self.case_signature(), waiting)
+                self.restart()
+                self.assertEqual(self.state(), before)
+                self.assertEqual(self.sql("SELECT * FROM drafts WHERE id = ?", (draft["id"],))[0], draft)
+                self.assertEqual(self.client.post(f"/clinic/draft/{draft['id']}/approve",
+                                                  data={"final_text": "不可提早送出"}).status_code, 400)
+                self.use(steps=STEPS_REVISED)
+                self.assertEqual(self.client.post("/clinic/case/1/order", data=REVISED_FORM).status_code, 200)
+                fresh = self.get_ok("/clinic/case/1")
+                self.assertNotIn("照護計畫產生中斷", fresh)
+                self.assertNotEqual(self.draft_id(fresh), draft["id"])
+                self.assertEqual(self.state(), before)
 
     def test_interrupted_confirmation_keeps_the_photo_fields_and_one_receipt(self):
         self.use(extract=extract(FULL_FIELDS), photo={"description": "一張照片"}, summary=self.interrupt)
