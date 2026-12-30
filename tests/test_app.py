@@ -395,6 +395,51 @@ class UploadTest(AppTest):
 
 
 class ErrorAndPageTest(AppTest):
+    def test_older_confirmation_is_held_while_correction_is_still_running_even_without_prompt_id(self):
+        self.use(extract=extract(FULL_FIELDS))
+        self.say(ALL_SAID)
+        attempts = []
+
+        def correcting(_):
+            with self.app.app_context():
+                attempts.append(self.act("confirm").status_code)
+            return extract({"frequency": "四次"})
+
+        self.use(extract=correcting, summary=SUMMARY)
+        self.say("次數改成四次")
+        self.assertEqual(attempts, [400])
+        self.assertEqual(self.act("confirm").status_code, 200)
+        self.assertEqual(json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])["fields"]["frequency"], "四次")
+
+    def test_parallel_corrections_require_a_fresh_answer_before_confirmation(self):
+        for case_id, result in enumerate((extract({"appetite": "食慾很差"}), llm.LLMError("timeout")), 1):
+            with self.subTest(case_id=case_id):
+                self.use(extract=extract(FULL_FIELDS))
+                self.say(ALL_SAID, case=case_id)
+                prompts = []
+
+                def newer_correction(_):
+                    with self.app.app_context():
+                        state = self.say("更正，前天開始", case=case_id).get_json()
+                    prompts.append(state["messages"][-1]["id"])
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                self.use(extract=[newer_correction, extract({"onset": "前天開始"}),
+                                  extract({"energy": "還好"}), extract({"appetite": "食慾很差"})], summary=SUMMARY)
+                response = self.say("更正，食慾很差", case=case_id).get_json()
+                action = f"/api/case/{case_id}/action"
+                self.assertEqual(self.client.post(action, json={"action": "confirm", "prompt_id": prompts[0]}).status_code, 400)
+                self.assertEqual(response["case"]["status"], "intake")
+                self.assertIn("食慾", response["messages"][-1]["text"])
+                self.assertIn("更正，食慾很差", self.get_ok("/clinic/queue"))
+                self.assertEqual(self.say("精神還好", case=case_id).get_json()["case"]["status"], "intake")
+                fresh = self.say("食慾很差", case=case_id).get_json()["messages"][-1]["id"]
+                self.assertEqual(self.client.post(action, json={"action": "confirm", "prompt_id": fresh}).status_code, 200)
+                fields = json.loads(self.sql("SELECT summary FROM cases WHERE id = ?", (case_id,))[0][0])["fields"]
+                self.assertEqual((fields["onset"], fields["appetite"]), ("前天開始", "食慾很差"))
+
     def test_phone_and_clinic_keep_taipei_dates_across_midnight_and_new_year(self):
         for text, at in [("先前的回報", "2026-12-31T15:59:00+00:00"),
                          ("新一年的回報", "2026-12-31T16:00:00+00:00"),
@@ -474,6 +519,21 @@ class ErrorAndPageTest(AppTest):
         self.assertEqual(self.client.post(url, data={"reminder_id": first}).status_code, 400)
         self.assertEqual(self.state(), after)
         self.assertIn(f'name="reminder_id" value="{after["reminders"][1]["id"]}"', self.get_ok("/clinic/case/1"))
+
+    def test_unnamed_medication_with_changed_schedule_is_not_silently_dropped(self):
+        self.reach_submitted()
+        self.use(steps=STEPS)
+        url = "/clinic/case/1/order"
+        form = {**ORDER_FORM, "med_name": ["示範藥A", ""], "med_timing": ["飯後", ""]}
+        untouched = {**form, "med_times": ["2", "2"], "med_days": ["5", "5"]}
+        self.assertEqual(self.client.post(url, data=untouched).status_code, 200)
+        before = self.sql("SELECT * FROM drafts")
+        for times, days in (("1", "5"), ("2", "3"), ("2", "")):
+            with self.subTest(times=times, days=days):
+                response = self.client.post(url, data={**form, "med_times": ["2", times], "med_days": ["5", days]})
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("藥名", response.get_json()["error"])
+                self.assertEqual(self.sql("SELECT * FROM drafts"), before)
 
     def test_incomplete_medication_row_cannot_replace_a_valid_order(self):
         self.reach_submitted()
@@ -1244,6 +1304,136 @@ class MessageRetryTest(AppTest):
 
 
 class InterruptionTest(AppTest):
+    def test_explicit_chief_correction_cannot_be_dropped_after_timeout_or_restart(self):
+        corrections = ("狀況要更正，是拉肚子不是吐", "這個狀況要更正，是拉肚子", "這個狀況需要更正，是拉肚子",
+                       "這個狀況要修改，是拉肚子", "這個狀況需要修改，是拉肚子", "我要修改這個狀況，是拉肚子",
+                       "這個狀況要改，是拉肚子", "這個狀況改一下", "這個狀況講錯了", "這個狀況不對",
+                       "這個狀況剛剛沒說清楚")
+        for case_id, text in ((n, t) for n in (1, 2) for t in corrections):
+            with self.subTest(text=text, restart=case_id == 2):
+                self.use(extract=extract(FULL_FIELDS))
+                self.say(ALL_SAID, case=case_id)
+                self.use(extract=[llm.LLMError("timeout") if case_id == 1 else self.interrupt,
+                                  extract({"energy": "精神還好"}), extract({"chief": "拉肚子"})])
+                if case_id == 1:
+                    self.say(text, case=case_id)
+                else:
+                    with self.assertRaises(SystemExit):
+                        self.say(text, case=case_id)
+                    self.restart()
+                state = self.say("精神還好", case=case_id).get_json()
+                self.assertEqual(state["case"]["status"], "intake")
+                self.assertIn("什麼狀況", state["messages"][-1]["text"])
+                self.assertEqual(self.say("拉肚子", case=case_id).get_json()["case"]["status"], "awaiting_confirm")
+
+    def test_same_word_in_another_field_cannot_verify_a_disputed_answer(self):
+        for case_id, interrupted in ((1, False), (2, True)):
+            with self.subTest(restart=interrupted):
+                self.use(extract=extract({**FULL_FIELDS, "excretion": "正常"}))
+                self.say(ALL_SAID, case=case_id)
+
+                def change_energy(_):
+                    with self.app.app_context():
+                        self.say("精神正常", case=case_id)
+                    if interrupted:
+                        raise SystemExit()
+                    raise llm.LLMError("timeout")
+
+                self.use(extract=[change_energy, extract({"energy": "正常"}), extract({"appetite": "還好"})])
+                if interrupted:
+                    with self.assertRaises(SystemExit):
+                        self.say("排泄要更正，變軟了", case=case_id)
+                    self.restart()
+                else:
+                    self.say("排泄要更正，變軟了", case=case_id)
+                state = self.say("食慾還好", case=case_id).get_json()
+                self.assertEqual(state["case"]["status"], "intake")
+                fields = json.loads(self.sql("SELECT fields FROM cases WHERE id = ?", (case_id,))[0][0])
+                self.assertEqual(fields["energy"], "正常")
+                self.assertNotIn("excretion", fields)
+
+    def test_unfinished_or_emergency_messages_do_not_verify_an_earlier_disputed_value(self):
+        for case_id in (1, 2):
+            with self.subTest(case_id=case_id):
+                self.use(extract=extract(FULL_FIELDS))
+                self.say(ALL_SAID, case=case_id)
+                self.use(extract=self.interrupt)
+                with self.assertRaises(SystemExit):
+                    self.say("次數要更正", case=case_id)
+                if case_id == 1:
+                    with self.assertRaises(SystemExit):
+                        self.say("吐了三次", case=case_id)
+                else:
+                    self.assertEqual(self.say("誤食後吐了三次", case=case_id).status_code, 200)
+                self.restart()
+                fields = self.sql("SELECT fields FROM cases WHERE id = ?", (case_id,))[0][0]
+                self.assertNotIn("frequency", json.loads(fields))
+
+    def test_restart_keeps_only_the_newer_answer_to_an_interrupted_correction(self):
+        for case_id, new_fields, text in ((1, {"frequency": "五次"}, "更正次數為五次"),
+                                          (2, {"onset": "前天"}, "從前天開始")):
+            with self.subTest(case_id=case_id):
+                self.use(extract=extract(FULL_FIELDS))
+                self.say(ALL_SAID, case=case_id)
+
+                def interrupted(_):
+                    with self.app.app_context():
+                        newer = self.say(text, case=case_id).get_json()
+                    self.assertEqual(newer["case"]["status"], "awaiting_confirm")
+                    raise SystemExit()
+
+                self.use(extract=[interrupted, extract(new_fields)])
+                with self.assertRaises(SystemExit):
+                    self.say("次數更正為四次", case=case_id)
+                self.restart()
+                row = self.sql("SELECT fields, status FROM cases WHERE id = ?", (case_id,))[0]
+                fields = json.loads(row["fields"])
+                self.assertEqual(fields.get("frequency"), new_fields.get("frequency"))
+                self.assertEqual(fields["onset"], new_fields.get("onset", FULL_FIELDS["onset"]))
+                self.assertEqual(row["status"], "intake")
+
+    def test_interrupted_photo_alone_does_not_force_a_text_correction(self):
+        self.use(extract=extract(FULL_FIELDS), photo=self.interrupt, summary=SUMMARY)
+        self.say(ALL_SAID)
+        with self.assertRaises(SystemExit):
+            self.say("", image=True)
+        self.restart()
+        state = self.state()
+        self.assertIn(state["photo"], self.get_ok("/clinic/queue"))
+        self.assertEqual(state["case"]["status"], "awaiting_confirm")
+        self.assertEqual(self.act("confirm").status_code, 200)
+        summary = json.loads(self.sql("SELECT summary FROM cases WHERE id = 1")[0][0])
+        self.assertEqual(summary["fields"], FULL_FIELDS)
+        self.assertEqual(summary["photo"], state["photo"].split("/")[-1])
+        self.assertIsNone(summary["photo_desc"])
+
+    def test_interrupted_correction_cannot_confirm_previous_answers_after_restart(self):
+        self.use(extract=[extract(FULL_FIELDS), self.interrupt], summary=SUMMARY)
+        original = self.say(ALL_SAID).get_json()
+        prompt = original["messages"][-1]["id"]
+        data = {"case_gen": original["case"]["gen"], "text": "次數要更正為五次", "request_id": "8" * 32}
+        with self.assertRaises(SystemExit):
+            self.client.post("/api/case/1/message", data=data)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 0)
+        self.assertNotIn("次數要更正為五次", self.get_ok("/clinic/queue"))
+        self.restart()
+        recovered = self.state()
+        self.restart()
+        self.assertEqual(self.client.post("/api/case/1/message", data=data).get_json(), recovered)
+        self.assertEqual(self.client.post("/api/case/1/action", json={"action": "confirm", "prompt_id": prompt}).status_code, 400)
+        self.assertEqual(recovered["case"]["status"], "intake")
+        self.assertIn("醫院人員", recovered["messages"][-1]["text"])
+        self.assertIn("幾次", recovered["messages"][-1]["text"])
+        self.assertEqual(sum(m["text"] == data["text"] for m in recovered["messages"]), 1)
+        self.assertEqual(self.get_ok("/clinic/queue").count("<blockquote>次數要更正為五次</blockquote>"), 1)
+        recovered_draft, = self.sql("SELECT summary, body FROM drafts WHERE kind = 'handoff'")
+        self.assertEqual(tuple(recovered_draft), ("訊息整理中斷", ""))
+        self.use(extract=[extract({"energy": "精神好"}), extract({"frequency": "五次"})], summary=SUMMARY)
+        self.assertEqual(self.say("精神好").get_json()["case"]["status"], "intake")
+        self.assertEqual(self.say("五次").get_json()["case"]["status"], "awaiting_confirm")
+        self.assertEqual(self.act("confirm").status_code, 200)
+        self.assertEqual(json.loads(self.sql("SELECT summary FROM cases WHERE id=1")[0][0])["fields"]["frequency"], "五次")
+
     def test_clinic_distinguishes_a_failed_summary_from_one_in_progress(self):
         for case_id, result in enumerate((llm.LLMError("timeout"), {**SUMMARY, "timeline": "可能是腸胃炎"}), 1):
             with self.subTest(case_id=case_id):
@@ -1355,6 +1545,57 @@ class ResetTest(AppTest):
         self.assertEqual(self.fetch(old)[0], 404)
         self.assertEqual(self.state()["photo"], new[0])
         self.assertEqual(self.fetch(new[0]), (200, PNG))
+
+    def test_snapshot_views_leave_the_callers_transaction_untouched(self):
+        with self.app.app_context():
+            conn = app_module.get_db()
+            for path in ("/clinic/case/1", "/clinic", "/api/clinic", "/api/case/1"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 200)
+                    self.assertFalse(conn.in_transaction)
+                    conn.execute("BEGIN")
+                    try:
+                        self.assertEqual(self.client.get(path).status_code, 200)
+                        self.assertTrue(conn.in_transaction)
+                    finally:
+                        conn.rollback()
+
+    def test_clinic_poll_counts_and_case_status_share_a_snapshot(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("照護中的回報")
+        before = self.client.get("/api/clinic").get_json()
+        self.assertEqual(before["pending"], 1)
+        other = db.connect(self.db_path)
+        self.addCleanup(other.close)
+        counts = app_module.pending_stats
+
+        def reset_before_count(conn):
+            db.reset_demo(other)
+            return counts(conn)
+
+        with mock.patch.object(app_module, "pending_stats", reset_before_count):
+            self.assertEqual(self.client.get("/api/clinic").get_json(), before)
+        self.assertEqual(self.client.get("/api/clinic").get_json()["pending"], 0)
+
+    def test_clinic_list_and_alerts_share_a_snapshot(self):
+        self.reach_in_care()
+        self.use(reply=REPLY)
+        self.say("照護中的回報")
+        self.say("剛吞了一段繩子")
+        before = self.get_ok("/clinic")
+        self.assertEqual(self.boot(before)["unseen"], 1)
+        other = db.connect(self.db_path)
+        self.addCleanup(other.close)
+        alerts = app_module.alerts_state
+
+        def reset_before_alerts(conn):
+            db.reset_demo(other)
+            return alerts(conn)
+
+        with mock.patch.object(app_module, "alerts_state", reset_before_alerts):
+            self.assertEqual(self.get_ok("/clinic"), before)
+        self.assertEqual(self.boot(self.get_ok("/clinic"))["unseen"], 0)
 
     def test_phone_case_and_conversation_share_one_read_snapshot(self):
         self.use(extract=extract(FULL_FIELDS))

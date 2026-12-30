@@ -16,9 +16,9 @@
     <h3 class="f-title">用藥</h3>
     <p class="hint">示範計畫至少需一筆用藥。提醒依每日次數固定排程，「時機」只作文字說明。核可前請核對下方計畫的提醒時間。</p>
     <div id="meds">
-      {% for m in (o.meds if o else [{'name': '', 'times_per_day': 2, 'timing': '', 'days': 5}]) %}{{ med_row(m) }}{% endfor %}
+      {% for m in (o.meds if o else [blank_med]) %}{{ med_row(m) }}{% endfor %}
     </div>
-    <template id="med-tpl">{{ med_row({'name': '', 'times_per_day': 2, 'timing': '', 'days': 5}) }}</template>
+    <template id="med-tpl">{{ med_row(blank_med) }}</template>
     <button type="button" class="btn small" id="add-med">＋ 新增一筆用藥</button>
     <div class="f-row">
       <label class="grow">飲食<input name="diet_text" value="{{ o.diet.text if o else '' }}" maxlength="200" autocomplete="off"></label>
@@ -29,12 +29,12 @@
     <label class="block">補充
       <span class="with-mic">
         <textarea name="note" id="note" rows="2" maxlength="200">{{ o.note if o else '' }}</textarea>
-        <button type="button" class="mic" id="mic" hidden aria-label="用語音輸入補充" title="語音輸入（國語）">
+        <button type="button" class="mic" id="mic" hidden aria-pressed="false" aria-label="用語音輸入補充" title="語音輸入（國語）">
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
         </button>
       </span>
     </label>
-    <p class="form-error" hidden></p>
+    <p class="form-error" role="alert" hidden></p>
     <button type="submit" class="btn primary big">{{ label }}</button>
     <p class="hint">AI 只把醫囑改寫成白話步驟，不會新增藥物或劑量；產生後要由{{ vet }}核可才會送給飼主。{{ extra }}</p>
   </form>

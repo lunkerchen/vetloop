@@ -563,6 +563,89 @@ class IntakeTest(FlowTest):
         self.assertEqual(self.case()["status"], "awaiting_confirm")
         self.assertEqual(json.loads(self.case()["fields"])["frequency"], "五次")
 
+    def test_old_answer_in_a_different_part_of_this_message_is_not_a_verified_field(self):
+        for case_id, payload in enumerate(({"energy": "精神正常"}, {"energy": "正常"}), 1):
+            with self.subTest(payload=payload):
+                self.set_status("awaiting_confirm", case_id, {**FULL_FIELDS, "excretion": "正常"})
+                self.use(extract=[extract(payload), extract({"appetite": "食慾還好"})])
+                flows.owner_message(self.conn, case_id, "排泄要更正，變軟了，精神正常")
+                flows.owner_message(self.conn, case_id, "食慾還好")
+                self.assertEqual(self.case(case_id)["status"], "intake")
+                fields = json.loads(self.case(case_id)["fields"])
+                self.assertNotIn("excretion", fields)
+                self.assertEqual(fields["energy"], payload["energy"])
+                self.assertIn("排便排尿", self.messages(case_id=case_id)[-1]["text"])
+
+    def test_other_answers_described_as_a_situation_keep_the_chief_complaint(self):
+        cases = (("精神狀況還好，食慾正常", {"energy": "精神狀況還好", "appetite": "食慾正常"}),
+                 ("目前狀況是從昨天晚上開始的", {"onset": "從昨天晚上開始"}),
+                 ("開始時間改成前天晚上，其他的狀況不用修改", {"onset": "前天晚上"}),
+                 ("精神狀況改為正常", {"energy": "正常"}),
+                 ("目前狀況還不錯，食慾正常", {"appetite": "食慾正常"}),
+                 ("狀況沒錯，次數改成四次", {"frequency": "四次"}),
+                 ("狀況不用改，精神還好", {"energy": "精神還好"}),
+                 ("狀況沒有改變，精神還好", {"energy": "精神還好"}),
+                 ("排尿狀況改為正常", {"excretion": "正常"}),
+                 ("昨晚開始狀況不對勁，一天三次", {"onset": "昨晚開始", "frequency": "一天三次"}))
+        for status in ("intake", "awaiting_confirm"):
+            known = FULL_FIELDS if status == "awaiting_confirm" else {
+                k: FULL_FIELDS[k] for k in ("chief", "onset", "frequency")}
+            for text, answers in cases:
+                with self.subTest(status=status, text=text):
+                    self.set_status(status, fields=known)
+                    self.use(extract=extract(answers))
+                    flows.owner_message(self.conn, 1, text)
+                    self.assertEqual(json.loads(self.case()["fields"]), {**known, **answers})
+                    self.assertEqual(self.case()["status"], status)
+                    self.assertEqual(self.drafts(), [])
+
+    def test_improvement_is_not_a_correction_of_the_chief_complaint(self):
+        self.set_status("intake", fields={"chief": FULL_FIELDS["chief"]})
+        self.use(extract=extract({"energy": "精神還好"}))
+        flows.owner_message(self.conn, 1, "這個狀況改善一點了，精神還好")
+        self.assertEqual(json.loads(self.case()["fields"]), {"chief": FULL_FIELDS["chief"], "energy": "精神還好"})
+
+    def test_a_question_about_the_situation_keeps_the_chief_complaint(self):
+        self.set_status("intake", fields={"chief": FULL_FIELDS["chief"]})
+        self.use(extract=extract({}))
+        flows.owner_message(self.conn, 1, "這個狀況嚴重嗎？")
+        self.assertEqual(json.loads(self.case()["fields"]), {"chief": FULL_FIELDS["chief"]})
+        self.assertIn("什麼時候開始", self.ai_texts()[-1])
+
+    def test_a_general_reference_to_the_situation_does_not_clear_the_chief_complaint(self):
+        self.use(extract=[extract({"chief": FULL_FIELDS["chief"]}),
+                          extract({"onset": "昨天晚上", "frequency": "一天三次"})])
+        flows.owner_message(self.conn, 1, FULL_FIELDS["chief"])
+        flows.owner_message(self.conn, 1, "這個狀況從昨天晚上開始，一天三次")
+        self.assertEqual(json.loads(self.case()["fields"]).get("chief"), FULL_FIELDS["chief"])
+        self.assertIn("食慾", self.ai_texts()[-1])
+
+    def test_changing_onset_while_leaving_other_details_unchanged_keeps_the_chief_complaint(self):
+        for suffix in ("，其他狀況不變", "，其他狀況不用修改", " 其他狀況不變"):
+            with self.subTest(suffix=suffix):
+                self.set_status("awaiting_confirm")
+                self.use(extract=extract({"onset": "前天晚上"}))
+                flows.owner_message(self.conn, 1, "開始時間改成前天晚上" + suffix)
+                self.assertEqual(json.loads(self.case()["fields"]), {**FULL_FIELDS, "onset": "前天晚上"})
+                self.assertEqual(self.case()["status"], "awaiting_confirm")
+                self.assertEqual(self.drafts(), [])
+
+    def test_confident_extraction_cannot_silently_skip_a_named_correction(self):
+        for answer in ({}, {"appetite": FULL_FIELDS["appetite"]}, {"energy": "精神還好"}):
+            with self.subTest(answer=answer):
+                self.set_status("awaiting_confirm")
+                self.use(extract=[extract(answer), extract({"appetite": "吃得很好"}), extract({"energy": "精神還好"})])
+                flows.owner_message(self.conn, 1, "更正，食慾變好了，精神還好")
+                self.assertEqual(self.case()["status"], "intake")
+                self.assertNotIn("appetite", json.loads(self.case()["fields"]))
+                self.assertIn("食慾", self.messages()[-1]["text"])
+                flows.owner_message(self.conn, 1, "吃得很好")
+                if "energy" not in answer:
+                    self.assertEqual(self.case()["status"], "intake")
+                    self.assertNotIn("energy", json.loads(self.case()["fields"]))
+                    flows.owner_message(self.conn, 1, "精神還好")
+                self.assertEqual(self.case()["status"], "awaiting_confirm")
+
     def test_each_failed_correction_keeps_its_own_named_field_open(self):
         self.set_status("awaiting_confirm")
         self.use(extract=[llm.LLMError("timeout"), llm.LLMError("timeout"),
@@ -1688,6 +1771,23 @@ class ReviseOrderTest(FlowTest):
         self.assertEqual(self.drafts("reply"), [])
         self.assertEqual(json.loads(self.drafts("handoff", "pending")[0]["flags"]), [flows.STALE_FLAG])
 
+    def test_revision_approved_during_photo_description_needs_a_person(self):
+        draft_id = self.revise()
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def describe(_):
+            flows.approve_draft(other, draft_id, self.body(draft_id), now=LATER)
+            return {"description": "兩個白點"}
+
+        self.use(photo=describe, reply={"change_summary": "已收到", "reply": "文字草稿", "confidence": 1})
+        flows.owner_message(self.conn, 1, "剛餵過，補照片", image_path="report.png")
+        self.assertEqual(json.loads(self.case()["order_json"]), REVISED)
+        self.assertEqual(self.drafts("reply"), [])
+        handoff, = self.drafts("handoff", "pending")
+        self.assertEqual(json.loads(handoff["flags"]), [flows.STALE_FLAG])
+        self.assertEqual(self.fake.kinds(), ["photo"])
+
     def test_reapproval_with_unchanged_order_invalidates_an_inflight_reply(self):
         draft_id = self.revise(order=ORDER, steps=STEPS)
         other = db.connect(self.dir / "test.db")
@@ -2059,6 +2159,81 @@ class IntakeRaceTest(FlowTest):
     def assert_no_auto_question(self, since=0):
         ai = self.messages("ai")[since:]
         self.assertEqual(ai, [], [m["text"] for m in ai])
+
+    def test_interleaved_answer_about_timing_keeps_the_original_chief_complaint(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+        self.set_status("intake", fields={"chief": FULL_FIELDS["chief"]})
+
+        def earlier(_):
+            flows.owner_message(other, 1, "精神還好")
+            return extract({"onset": "昨天晚上", "frequency": "三次"})
+
+        self.use(extract=[earlier, extract({"energy": "精神還好"})])
+        flows.owner_message(self.conn, 1, "這個狀況從昨天晚上開始，一天三次")
+        self.assertEqual(json.loads(self.case()["fields"]), {"chief": FULL_FIELDS["chief"], "energy": "精神還好"})
+        self.assertIn("什麼時候開始", self.messages()[-1]["text"])
+
+    def test_slow_photo_caption_cannot_undo_a_newer_correction(self):
+        self.set_status("awaiting_confirm")
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def describe(_):
+            flows.owner_message(other, 1, "更正，最新是五次")
+            return {"description": "兩個白點"}
+
+        self.use(photo=describe, extract=[extract({"frequency": "五次"}), extract({"frequency": "四次"})])
+        flows.owner_message(self.conn, 1, "照片中是四次", image_path="earlier.png")
+        self.assertEqual(json.loads(self.case()["fields"])["frequency"], "五次")
+        self.assertEqual(self.case()["photo_desc"], "兩個白點")
+        self.assertEqual(len(self.messages("ai")), 1)
+        handoff, = self.drafts("handoff", "pending")
+        source = self.conn.execute("SELECT message_id FROM draft_sources WHERE draft_id = ?", (handoff["id"],)).fetchone()
+        self.assertEqual(source["message_id"], self.messages("owner")[0]["id"])
+
+    def test_slow_caption_correction_does_not_reappear_as_an_old_answer_to_another_question(self):
+        self.set_status("awaiting_confirm")
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+
+        def describe(_):
+            flows.owner_message(other, 1, "前天晚上開始")
+            return {"description": "一個白點"}
+
+        answers = {"更正為四次": {"frequency": "四次"}, "前天晚上開始": {"onset": "前天晚上開始"},
+                   "精神還好": {"energy": "還好"}, "四次": {"frequency": "四次"}}
+        self.use(photo=describe, extract=lambda user: extract(answers[json.loads(user)["message"]]))
+        flows.owner_message(self.conn, 1, "更正為四次", image_path="first.png")
+        flows.owner_message(self.conn, 1, "精神還好")
+        self.assertEqual(self.case()["status"], "intake")
+        self.assertNotIn("frequency", json.loads(self.case()["fields"]))
+        self.assertIn("一天大概幾次", self.messages()[-1]["text"])
+        flows.owner_message(self.conn, 1, "四次")
+        fields = json.loads(self.case()["fields"])
+        self.assertEqual((fields["onset"], fields["frequency"]), ("前天晚上開始", "四次"))
+        self.assertEqual(self.case()["status"], "awaiting_confirm")
+
+    def test_late_correction_cannot_override_a_newer_repetition_of_the_original_value(self):
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+        original = extract({"frequency": "吐了三次"})
+        late = extract({"frequency": "四次"})
+        for case_id, photo in enumerate((None, "before.png"), 1):
+            with self.subTest(photo=photo):
+                self.set_status("awaiting_confirm", case_id)
+
+                def newer_message(_):
+                    flows.owner_message(other, case_id, "重新確認過，吐了三次")
+                    return {"description": "一個白點"} if photo else late
+
+                self.use(photo=newer_message, extract=[original, late] if photo else [newer_message, original])
+                flows.owner_message(self.conn, case_id, "更正為四次", image_path=photo)
+                row = self.case(case_id)
+                self.assertNotEqual(json.loads(row["fields"]).get("frequency"), "四次")
+                self.assertEqual(row["status"], "intake")
+                with self.assertRaises(ValueError):
+                    flows.owner_action(self.conn, case_id, "confirm")
 
     def test_case_pushed_to_in_care_while_llm_is_running(self):
         def llm_takes_long(user):  # 假 LLM 執行的時候，別人（醫師流程）已經把案例推進到 in_care

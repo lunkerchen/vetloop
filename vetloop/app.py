@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 
 from flask import Flask, current_app, g, jsonify, render_template, request, send_from_directory, url_for
@@ -29,6 +30,7 @@ STATUS_LABELS = {
     "ordered": "照護計畫待核可", "in_care": "照護中",
 }
 KIND_LABELS = {"med": "用藥提醒", "recheck": "回診提醒"}
+BLANK_MED = {"name": "", "times_per_day": 2, "timing": "", "days": 5}
 REVISING_LABEL = "照護中・新醫囑待核可"
 RECORDED = "已記錄"  # 手機面板只說有沒有記錄，不顯示 AI 挑出來的值
 
@@ -39,6 +41,19 @@ def get_db():
     if "db" not in g:
         g.db = db.connect(current_app.config["DB_PATH"])
     return g.db
+
+
+def _read_snapshot(view):
+    """同一頁的多次讀取共用快照，避免重設時混入不同案例的資料。"""
+    @wraps(view)
+    def read(*args, **kwargs):
+        conn = get_db()
+        if conn.in_transaction:
+            return view(*args, **kwargs)
+        with conn:
+            conn.execute("BEGIN")
+            return view(*args, **kwargs)
+    return read
 
 
 def _fmt(iso, pattern):
@@ -248,10 +263,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         conn.execute("PRAGMA journal_mode = WAL")  # 輪詢讀取不擋寫入
         if conn.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 0:
             db.reset_demo(conn)
-        # 單一服務的示範站重啟時，把上次正在處理的回報交給人員，不自動重送飼主訊息。
-        with conn:
-            conn.execute("UPDATE drafts SET body = '' WHERE kind = 'handoff' AND status = 'pending'"
-                         " AND body IS NULL AND id IN (SELECT draft_id FROM draft_sources)")
+        flows.recover_reports(conn)
     finally:
         conn.close()
 
@@ -302,11 +314,9 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return render_template("phone.html", case=get_case(get_db(), case_id))
 
     @app.get("/api/case/<int:case_id>")
+    @_read_snapshot
     def api_case(case_id):
-        conn = get_db()
-        with conn:
-            conn.execute("BEGIN")  # 案例世代、對話和提醒必須來自同一個快照
-            return jsonify(case_state(conn, case_id))
+        return jsonify(case_state(get_db(), case_id))
 
     @app.post("/api/case/<int:case_id>/message")
     def post_message(case_id):
@@ -355,10 +365,12 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return jsonify(alerts_state(conn))
 
     @app.get("/api/clinic")
+    @_read_snapshot
     def api_clinic():
         return jsonify(clinic_state(get_db()))
 
     @app.get("/clinic")
+    @_read_snapshot
     def clinic():
         conn = get_db()
         cases = conn.execute(
@@ -369,9 +381,9 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return render_clinic("clinic.html", cases=rows, boot=alerts_state(conn))
 
     @app.get("/clinic/case/<int:case_id>")
+    @_read_snapshot
     def clinic_case(case_id):
         conn = get_db()
-        conn.execute("BEGIN")  # 表單內容和版本必須取自同一個快照
         state = case_state(conn, case_id)
         case = get_case(conn, case_id)
         plan = flows.latest_plan(conn, case_id)
@@ -387,7 +399,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             "clinic_case.html", case=case, state=state, plan=plan, field_labels=flows.FIELD_LABELS,
             clinic_sig=clinic_sig(version, state["messages"][-1]["id"] if state["messages"] else 0,
                                   plan and plan["ready"], summary and summary.get("provisional")),
-            order_version=version,
+            order_version=version, blank_med=BLANK_MED,
             summary=summary, order=order, revision=revision,
             reminder_slots={n: "、".join(f"{h:02d}:00" for h in hours) for n, hours in flows.REMINDER_SLOTS.items()},
             status_label=clinic_status_label(case["status"], revision), disclaimer=DISCLAIMER,
@@ -400,9 +412,12 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         columns = [form.getlist(k) for k in ("med_name", "med_times", "med_timing", "med_days")]
         if len({len(column) for column in columns}) != 1:
             raise ValueError("用藥欄位不完整，請確認每一筆用藥後再送出")
-        meds = [{"name": name, "times_per_day": times, "timing": timing, "days": days}
-                for name, times, timing, days in zip(*columns)
-                if name.strip() or timing.strip()]  # 整列空白的跳過
+        meds = []
+        for name, times, timing, days in zip(*columns):
+            if not name.strip() and not timing.strip() and (
+                    times == str(BLANK_MED["times_per_day"]) and days == str(BLANK_MED["days"])):
+                continue  # 只跳過保留表單預設值的空列
+            meds.append({"name": name, "times_per_day": times, "timing": timing, "days": days})
         order = {"meds": meds, "diet": {"text": form.get("diet_text", ""), "days": form.get("diet_days") or "0"},
                  "recheck_days": form.get("recheck_days") or "0",
                  "watch": _form_text("watch"), "note": _form_text("note")}

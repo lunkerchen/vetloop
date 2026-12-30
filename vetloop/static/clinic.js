@@ -27,11 +27,14 @@
   }
 
   const orderForm = $('#order form');
+  let rec = null;
+  const voiceHint = '請先結束語音輸入，等文字顯示並核對後再操作。';
   const orderValues = () => orderForm && new URLSearchParams(new FormData(orderForm)).toString();
   const originalOrder = orderValues();
   const orderEdited = () => orderValues() !== originalOrder;
-  const editedReplies = () => [...document.querySelectorAll('#queue-page textarea')].filter(t => t.value !== t.defaultValue);
-  const hasEdits = () => orderEdited() || editedReplies().length > 0;
+  const replyEditors = () => [...document.querySelectorAll('#queue-page textarea')];
+  const edited = t => t.value !== t.defaultValue;
+  const hasEdits = () => !!rec || orderEdited() || replyEditors().some(edited);
   let leaving = false;
   addEventListener('beforeunload', e => {
     if (!leaving && hasEdits()) {
@@ -59,18 +62,26 @@
   }
 
   // ---- data-async 表單 ----
+  function setBusy(busy) {
+    pill.disabled = busy;
+    for (const button of document.querySelectorAll('#queue-page button[type=submit]')) {
+      button.disabled = busy || button.form.hasAttribute('data-stale');
+    }
+  }
+
   document.addEventListener('submit', async (e) => {
     const form = e.target.closest('form[data-async]');
     if (!form) return;
     e.preventDefault();
-    if (pill.disabled || form.inert) return;
+    if (pill.disabled || form.inert || form.hasAttribute('data-stale')) return;
+    if (rec) return formError(form, voiceHint);
     if (form !== orderForm && orderEdited() &&
         !confirm('醫囑還有未儲存的修改。繼續會放棄修改並依原計畫操作，確定繼續？')) return;
     if (form.dataset.confirm && !confirm(form.dataset.confirm)) return;
     const button = $('button[type=submit]', form);
     const label = button.textContent;
     formError(form, '');
-    pill.disabled = true;
+    setBusy(true);
     form.inert = true;
     if (orderForm) orderForm.inert = true;
     button.disabled = true;
@@ -84,13 +95,13 @@
         queuePage.dataset.count = drafts.length;
         queuePage.dataset.lastId = drafts[drafts.length - 1].id.slice('draft-'.length);
         setPending(drafts.length);
-        pill.disabled = false;
+        setBusy(false);
       } else {
         go(data.next);
       }
     } catch (err) {
       formError(form, err.name === 'TimeoutError' ? '等待逾時，請重新整理頁面確認結果' : err.message);
-      pill.disabled = false;
+      setBusy(false);
       form.inert = false;
       if (orderForm) orderForm.inert = false;
       button.disabled = false;
@@ -121,47 +132,104 @@
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (mic && Recognition) {
     const note = $('#note');
-    let rec = null;
+    const finish = () => {
+      if (rec) rec.onresult = rec.onerror = rec.onend = null;
+      rec = null;
+      mic.disabled = false;
+      mic.classList.remove('on');
+      mic.setAttribute('aria-pressed', 'false');
+      for (const box of document.querySelectorAll('.form-error')) {
+        if (box.textContent === voiceHint) box.hidden = true;
+      }
+    };
+    const failed = () => {
+      finish();
+      formError(note.form, '語音輸入失敗，請核對補充內容並改用鍵盤輸入。');
+    };
     mic.hidden = false;
     mic.addEventListener('click', () => {
-      if (rec) { rec.stop(); return; }
-      rec = new Recognition();
-      rec.lang = 'zh-TW';
-      rec.continuous = true;
-      rec.interimResults = false;
-      rec.onresult = (ev) => {
-        let said = '';
-        for (let i = ev.resultIndex; i < ev.results.length; i++) {
-          if (ev.results[i].isFinal) said += ev.results[i][0].transcript;
+      if (rec) {
+        mic.disabled = true; // stop 後仍可能送來最後一段文字，等 end 才開放送出。
+        try { rec.stop(); } catch {
+          const interrupted = rec;
+          failed();
+          interrupted?.abort?.();
         }
-        if (said.trim() && !note.form.inert) note.value = (note.value ? note.value.trimEnd() + ' ' : '') + said.trim();
-      };
-      rec.onerror = (ev) => formError(note.form, `語音輸入失敗（${ev.error}），請改用鍵盤輸入`);
-      rec.onend = () => { rec = null; mic.classList.remove('on'); };
-      try { rec.start(); mic.classList.add('on'); } catch { rec = null; }
+        return;
+      }
+      try {
+        rec = new Recognition();
+        rec.lang = 'zh-TW';
+        rec.continuous = true;
+        rec.interimResults = false;
+        rec.onresult = (ev) => {
+          let said = '';
+          for (let i = ev.resultIndex; i < ev.results.length; i++) {
+            if (ev.results[i].isFinal) said += ev.results[i][0].transcript;
+          }
+          if (said.trim()) note.value = (note.value ? note.value.trimEnd() + ' ' : '') + said.trim();
+        };
+        rec.onerror = failed;
+        rec.onend = finish;
+        rec.start();
+        mic.classList.add('on');
+        mic.setAttribute('aria-pressed', 'true');
+      } catch {
+        failed();
+      }
     });
   }
 
   // ---- 新動態提示 ----
   const pill = $('#update-pill');
-  pill.addEventListener('click', async () => {
-    if (orderEdited() && !confirm('更新頁面會放棄未儲存的醫囑。要繼續嗎？')) return;
-    if (!queuePage || !editedReplies().length) return go(location.href);
-    // 只在本頁保留人工輸入。醫囑更新後草稿會換 id，不能把舊回覆套到新的醫囑。
-    pill.disabled = true;
-    try {
+  const matchesQueue = (page, s) => String(s.pending) === page.dataset.count &&
+    String(s.last_pending_id) === page.dataset.lastId;
+
+  async function loadQueue() {
+    // 下載途中可能有其他視窗核可，先核對待審狀態，過期時只重讀一次。
+    for (let attempt = 0; attempt < 2; attempt++) {
       const res = await fetch(location.href, { signal: AbortSignal.timeout(5000) });
       if (!res.ok) throw new Error();
       const next = new DOMParser().parseFromString(await res.text(), 'text/html').getElementById('queue-page');
       if (!next) throw new Error();
+      if (matchesQueue(next, await refreshClinic())) return next;
+    }
+    throw new Error();
+  }
+
+  pill.addEventListener('click', async () => {
+    if (rec) return formError(orderForm, voiceHint);
+    if (orderEdited() && !confirm('更新頁面會放棄未儲存的醫囑。要繼續嗎？')) return;
+    if (!queuePage) return go(location.href);
+    // 只在本頁保留人工輸入。醫囑更新後草稿會換 id，不能把舊回覆套到新的醫囑。
+    const label = pill.textContent;
+    setBusy(true);
+    pill.textContent = '佇列更新中…';
+    try {
+      const next = await loadQueue();
       let stale = false;
-      for (const editor of editedReplies()) {
+      let resumeEditing;
+      for (const editor of replyEditors()) {
         const replacement = $('#' + editor.closest('.draft').id + ' textarea', next);
-        if (replacement) replacement.value = editor.value;
-        else stale = true;
+        if (replacement) {
+          if (edited(editor)) replacement.value = editor.value;
+          if (editor === document.activeElement) {
+            const { selectionStart, selectionEnd, selectionDirection, scrollTop } = editor;
+            resumeEditing = () => {
+              replacement.focus({ preventScroll: true });
+              replacement.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+              replacement.scrollTop = scrollTop;
+            };
+          }
+        } else {
+          if (edited(editor)) stale = true;
+          editor.form.setAttribute('data-stale', '');
+          formError(editor.form, '這份草稿已送出或作廢。可先複製文字，再更新佇列。');
+        }
       }
       if (stale && !confirm('有已送出或作廢的草稿。確定會捨棄這些草稿的修改，取消可先複製文字。')) return;
       queuePage.replaceChildren(...next.childNodes);
+      resumeEditing?.();
       queuePage.dataset.count = next.dataset.count;
       queuePage.dataset.lastId = next.dataset.lastId;
       setPending(Number(next.dataset.count));
@@ -169,7 +237,8 @@
     } catch {
       alert('待審佇列更新失敗，已保留輸入內容，請再試一次。');
     } finally {
-      pill.disabled = false;
+      pill.textContent = label;
+      setBusy(false);
     }
   });
 
@@ -191,8 +260,7 @@
       throw new Error('未收到完整案例狀態');
     }
     setPending(s.pending);
-    if (queuePage && (String(s.pending) !== queuePage.dataset.count ||
-        String(s.last_pending_id) !== queuePage.dataset.lastId)) pill.hidden = false;
+    if (queuePage && !matchesQueue(queuePage, s)) pill.hidden = false;
     for (const c of s.cases) {
       if (casePage && String(c.id) === casePage.dataset.caseId && c.sig !== casePage.dataset.sig) pill.hidden = false;
       if (listPage) {
@@ -202,6 +270,7 @@
         $(`[data-last-for="${c.id}"]`).textContent = c.last;
       }
     }
+    return s;
   }
 
   // ---- 案例列表與緊急通知 ----

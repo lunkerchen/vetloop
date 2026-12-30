@@ -171,6 +171,7 @@ def _clean_list(items) -> list[str]:
 
 # 醫囑換了之後，照舊醫囑寫的回覆草稿作廢，改成這個 flag 的 handoff
 STALE_FLAG = "醫囑已更新：原本照舊醫囑寫的回覆已作廢，請照現行醫囑撰寫"
+INTERRUPTED = "訊息整理中斷"
 
 
 def _handoff(conn, case_id, text, flag="AI 無法自行回覆，請人員撰寫"):
@@ -207,21 +208,62 @@ def _question(fields, case) -> str:
     return "".join(sentences)
 
 
-def _merge(fields, new, text) -> tuple[int, bool]:
-    """只接受本則飼主原話中的片段，回傳採用的欄位數與是否有未核對的新值。"""
-    count, rejected = 0, False
+def _named_answers(fields, text, *, parsed=False):
+    named = {k: fields[k] for k, label in FIELD_LABELS.items() if label in text and fields.get(k)}
+    # 逾時或中斷時，所有點名的舊答案都要再核對。正常補答的「精神狀況」不代表在改主訴。
+    if parsed and "chief" in named:
+        scoped = re.sub(r"(?:其他|其它|其餘|精神|食慾|排泄|排便|排尿|大便|小便|飲食|用藥)的?狀況", "", text)
+        clauses = re.split(r"[，。,.；;！!？?\n]", scoped)
+        correction = r"更正|修正|修改|更改|改成|改為|改一下|[要想]改(?!善|變)|[說講寫填記弄]錯|不對(?!勁)"
+        if not any("狀況" in p and re.search(correction, p) for p in clauses):
+            named.pop("chief")
+    return named
+
+
+def _reopen_intake(conn, case, disputed):
+    """更正中斷或交錯時，保留其他視窗剛核對的值，讓舊確認失效。"""
+    fields = _fields(case)
+    for key, old in disputed.items():
+        if fields.get(key) == old:
+            fields.pop(key, None)
+    conn.execute("UPDATE cases SET fields = ?, status = 'intake' WHERE id = ?", (_j(fields), case["id"]))
+    question = _question(fields, case) or "請再告訴我需要補充的內容。"
+    _say(conn, case["id"], "system", "這次補充還沒核對，已轉給醫院人員。" + question)
+
+
+def recover_reports(conn):
+    """單一服務重啟後，將中斷的回報交給人員，同一則只復原一次。"""
+    with conn:
+        _begin(conn)
+        interrupted = conn.execute(
+            "SELECT d.id, d.case_id, d.summary, m.text FROM drafts d JOIN draft_sources s ON s.draft_id = d.id"
+            " JOIN messages m ON m.id = s.message_id WHERE d.kind = 'handoff' AND d.status = 'pending'"
+            " AND d.body IS NULL ORDER BY d.id").fetchall()
+        for work in interrupted:
+            conn.execute("UPDATE drafts SET body = '', summary = ? WHERE id = ?", (INTERRUPTED, work["id"]))
+            case = _case(conn, work["case_id"])
+            if work["text"] and case["status"] in ("intake", "awaiting_confirm"):
+                # 舊版沒有存處理前的值，具名欄位一律請飼主再核對。
+                disputed = (_named_answers(_fields(case), work["text"]) if work["summary"] == INTERRUPTED
+                            else json.loads(work["summary"] or "{}"))
+                _reopen_intake(conn, case, disputed)
+
+
+def _merge(fields, new, text) -> tuple[set[str], bool]:
+    """只接受本則飼主原話中的片段，回傳採用的欄位鍵與是否有未核對的新值。"""
+    accepted, rejected = set(), False
     for key, value in (new.items() if isinstance(new, dict) else ()):
         if key not in FIELD_LABELS or not isinstance(value, str):
             continue
         value = value.strip()
         if value and len(value) <= 200 and value in text:
             fields[key] = value
-            count += 1
+            accepted.add(key)
         elif value and value != fields.get(key):
             # 可能是更正，不能沿用先前的值。原始訊息仍保留在對話內。
             fields.pop(key, None)
             rejected = True
-    return count, rejected
+    return accepted, rejected
 
 
 def _owner_texts(conn, case_id) -> list[str]:
@@ -283,25 +325,34 @@ def owner_message(conn, case_id, text, image_path=None):
         # 等 AI 前先留下回報來源。處理中的 handoff 不開放核可，中斷後重啟才交給人員。
         work_id = None
         if image_path or case["status"] in ("intake", "awaiting_confirm", "in_care"):
-            work_id = _draft(conn, case_id, "handoff", "訊息整理中斷", None, ["請查看飼主原話與照片後回覆"])
+            # 只在尚不可核可的工作列暫存具名欄位舊值，轉為待審時換成固定摘要。
+            snapshot = None
+            if text and case["status"] in ("intake", "awaiting_confirm"):
+                snapshot = _j(_named_answers(_fields(case), text))
+            work_id = _draft(conn, case_id, "handoff", snapshot, None, ["請查看飼主原話與照片後回覆"])
             _link_source(conn, work_id, message_id)
+        received = case
         if image_path:
+            plan_at_upload = _care_version(conn, case_id) if case["status"] == "in_care" else None
             result = _ask(conn, case, PHOTO_SYSTEM, "請描述這張照片。", PHOTO_SCHEMA, image_path=image_path)
             desc = (result or {}).get("description")
             # 沒過護欄（或 LLM 失敗）就清成 NULL，不能讓舊照片的描述掛在新照片上。
             # 問診與待確認之間可以來回補答。已送出問診或換了照片就不回寫。
             latest = _latest_photo(conn, case_id)
-            before = case["status"]
             case = _case(conn, case_id)
             intake = ("intake", "awaiting_confirm")
             if latest and latest["id"] == message_id and (
-                    before == case["status"] or (before in intake and case["status"] in intake)):
+                    received["status"] == case["status"] or (received["status"] in intake and case["status"] in intake)):
                 conn.execute("UPDATE cases SET photo_desc = ? WHERE id = ?",
                              (desc.strip() if _passes(desc) else None, case_id))
 
         status = case["status"]
-        if status in ("intake", "awaiting_confirm"):
-            draft_id = _intake(conn, case, text)
+        if image_path and status == "in_care" and plan_at_upload != _care_version(conn, case_id):
+            _say(conn, case_id, "system", "收到，已轉給醫院。")
+            draft_id = _handoff(conn, case_id, text, STALE_FLAG)
+        elif status in ("intake", "awaiting_confirm"):
+            # 圖說依收到當下的欄位核對，純照片則沿用最新答案。
+            draft_id = _intake(conn, received if text else case, text, message_id)
         elif status == "in_care":
             draft_id = _in_care(conn, case, text)
         else:  # submitted / ordered：醫師還在處理，轉給人員
@@ -316,7 +367,7 @@ def owner_message(conn, case_id, text, image_path=None):
             _link_source(conn, draft_id, message_id)
 
 
-def _intake(conn, case, text):
+def _intake(conn, case, text, message_id):
     case_id, status_before, fields_before = case["id"], case["status"], case["fields"]
     fields = _fields(case)
     has_replied = conn.execute(
@@ -329,25 +380,33 @@ def _intake(conn, case, text):
         user = _j({"pet": f"{case['pet_name']}（{case['species']}）", "labels": FIELD_LABELS,
                    "known": fields, "message": text})
         result = _ask(conn, case, EXTRACT_SYSTEM, user, EXTRACT_SCHEMA) or {}
-        count, rejected = _merge(fields, result.get("fields"), text)
-        clarifying = clarifying and not count
-        unreadable = not count and _confidence(result) < CONFIDENCE_MIN
-        if unreadable:
-            # 失敗的更正若點名了欄位，回答別題不能讓這一欄的舊值恢復為已確認。
-            for key, label in FIELD_LABELS.items():
-                if label in text:
-                    fields.pop(key, None)
+        accepted, rejected = _merge(fields, result.get("fields"), text)
+        clarifying = clarifying and not accepted
+        unreadable = not accepted and _confidence(result) < CONFIDENCE_MIN
+        # 同一句的「精神正常」不能證實先前的「排泄正常」。
+        for key in _named_answers(fields, text, parsed=not unreadable).keys() - accepted:
+            fields.pop(key)
+            rejected = True
         needs_help = unreadable or (rejected and status_before == "awaiting_confirm")
     complete = not needs_help and not clarifying and not _missing(fields)
-    # 等 LLM 的時候案例可能已被推進（例如飼主按了確認，或另一則訊息先處理完）：
-    # 狀態和欄位都還是呼叫前的樣子才寫回，否則不送問句，交給人員
+    # 新的文字即使重申原值，也優先於較早的回答。單傳照片不更動問診答案。
     changed = conn.execute(
-        "UPDATE cases SET fields = ?, status = ? WHERE id = ? AND status = ? AND fields IS ?",
+        "UPDATE cases SET fields = ?, status = ? WHERE id = ? AND status = ? AND fields IS ?"
+        " AND (? OR NOT EXISTS (SELECT 1 FROM messages WHERE case_id = cases.id"
+        " AND sender = 'owner' AND text != '' AND id > ?))",
         (_j(fields), "awaiting_confirm" if complete else "intake", case_id, status_before,
-         fields_before)).rowcount
-    if changed != 1 or needs_help:
+         fields_before, not text, message_id)).rowcount
+    if changed != 1:
+        current = _case(conn, case_id)
+        if current["status"] in ("intake", "awaiting_confirm"):
+            disputed = {k: old for k, old in _fields(case).items() if fields.get(k) != old}
+            _reopen_intake(conn, current, disputed)
+        else:
+            _say(conn, case_id, "system", "我請醫院人員回覆您，請稍候。")
+        return _handoff(conn, case_id, text)
+    if needs_help:
         response = "我請醫院人員回覆您，請稍候。"
-        if changed and status_before == "awaiting_confirm":
+        if status_before == "awaiting_confirm":
             question = _question(fields, case) or "請再告訴我需要補充的內容。"
             response = "這次補充還沒核對，已轉給醫院人員。" + question
         _say(conn, case_id, "system", response)
@@ -372,6 +431,12 @@ def _plan_text(conn, case_id) -> str:
     return row["text"].split("\n\n", 1)[-1].removesuffix("\n\n" + DISCLAIMER)
 
 
+def _care_version(conn, case_id):
+    # 同一份醫囑重新核可，也會建立新一輪提醒。
+    return conn.execute("SELECT order_json, (SELECT MAX(id) FROM drafts WHERE case_id = cases.id"
+                        " AND kind = 'plan' AND status = 'sent') FROM cases WHERE id = ?", (case_id,)).fetchone()
+
+
 def _in_care(conn, case, text):
     """照護中飼主回報：只建草稿給獸醫審，不自動回覆。"""
     case_id = case["id"]
@@ -389,12 +454,9 @@ def _in_care(conn, case, text):
         "care_plan": {"order": order, "text": _plan_text(conn, case_id)},
         "reminders": {"sent": reminders["sent"], "acked": reminders["acked"]},
         "message": text})
-    # 同一份醫囑重新核可，也會建立新一輪提醒。
-    version_sql = ("SELECT order_json, (SELECT MAX(id) FROM drafts WHERE case_id = cases.id"
-                   " AND kind = 'plan' AND status = 'sent') FROM cases WHERE id = ?")
-    version = conn.execute(version_sql, (case_id,)).fetchone()
+    version = _care_version(conn, case_id)
     result = _ask(conn, case, REPLY_SYSTEM, user, REPLY_SCHEMA)
-    if conn.execute(version_sql, (case_id,)).fetchone() != version:
+    if _care_version(conn, case_id) != version:
         return _handoff(conn, case_id, text, STALE_FLAG)  # AI 起草期間新版醫囑核可了：草稿是照舊醫囑寫的
     summary, reply = (result or {}).get("change_summary"), (result or {}).get("reply")
     if not (isinstance(summary, str) and isinstance(reply, str) and reply.strip()):
@@ -418,10 +480,11 @@ def owner_action(conn, case_id, action, reminder_id=None, *, prompt_id=None):
             raise ValueError(f"未知的操作：{action}")
         if reminder_id is not None and (type(reminder_id) is not int or not 0 < reminder_id < 2**63):
             raise ValueError("reminder_id 必須是有效的正整數")
-        if action in ("confirm", "edit") and prompt_id is not None:
+        if action in ("confirm", "edit"):
             if conn.execute("SELECT 1 FROM drafts WHERE case_id = ? AND kind = 'handoff' AND body IS NULL"
                             " AND status = 'pending'", (case_id,)).fetchone():
                 raise ValueError("正在整理新收到的訊息，請稍後確認最新內容。")
+        if action in ("confirm", "edit") and prompt_id is not None:
             latest = conn.execute("SELECT MAX(id) FROM messages WHERE case_id = ? AND sender = 'ai' AND actions = ?",
                                   (case_id, _j(CONFIRM_ACTIONS))).fetchone()[0]
             if type(prompt_id) is not int or prompt_id != latest:
