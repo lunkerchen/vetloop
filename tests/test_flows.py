@@ -317,6 +317,21 @@ class GuardrailTest(unittest.TestCase):
 # ---------------------------------------------------------------- llm.ask（用假執行檔）
 
 class LLMAskTest(unittest.TestCase):
+    def test_unicode_line_separators_inside_a_result_are_not_stream_boundaries(self):
+        answer = {"steps": ["前段\u2028中段\u2029下一段\u0085末段"]}
+        line = json.dumps({"type": "result", "structured_output": answer}, ensure_ascii=False)
+        self.assertEqual(llm._structured_output((line + "\r\n").encode()), answer)
+
+    def test_broken_text_in_the_model_result_is_retried_instead_of_being_saved(self):
+        for broken in (b'"\xff"', b'"\\ud800"'):
+            with self.subTest(broken=broken):
+                bad = b'{"type":"result","structured_output":{"reply":' + broken + b'}}\n'
+                good = b'{"type":"result","structured_output":{"reply":"ok"}}\n'
+                results = [mock.Mock(returncode=0, stdout=line) for line in (bad, good)]
+                with mock.patch.object(llm.subprocess, "run", side_effect=results) as call:
+                    self.assertEqual(self.ask("fake"), {"reply": "ok"})
+                    self.assertEqual(call.call_count, 2)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

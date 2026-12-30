@@ -14,7 +14,11 @@
   async function request(url, opts = {}, timeout = 5000) {
     const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeout) });
     const data = await res.json().catch(() => null);
-    if (!res.ok) throw new Error(data?.error || `發生錯誤（${res.status}）`);
+    if (!res.ok) {
+      const error = new Error(data?.error || `發生錯誤（${res.status}）`);
+      error.rejected = res.status >= 400 && res.status < 500 && !!data?.error;
+      throw error;
+    }
     if (!data) throw new Error('回應不完整，請先確認最新狀態。');
     return data;
   }
@@ -62,10 +66,17 @@
   }
 
   // ---- data-async 表單 ----
+  const locked = form => form.matches('[data-stale], [data-unconfirmed=""]');
+  function markUnconfirmed(form) {
+    form.dataset.unconfirmed = '';
+    $('button[type=submit]', form).disabled = true;
+    formError(form, '沒有收到送出結果，正在核對最新狀態。請勿重送。');
+  }
+
   function setBusy(busy) {
     pill.disabled = busy;
     for (const button of document.querySelectorAll('#queue-page button[type=submit]')) {
-      button.disabled = busy || button.form.hasAttribute('data-stale');
+      button.disabled = busy || locked(button.form);
     }
   }
 
@@ -73,7 +84,7 @@
     const form = e.target.closest('form[data-async]');
     if (!form) return;
     e.preventDefault();
-    if (pill.disabled || form.inert || form.hasAttribute('data-stale')) return;
+    if (pill.disabled || form.inert || locked(form)) return;
     if (rec) return formError(form, voiceHint);
     if (form !== orderForm && orderEdited() &&
         !confirm('醫囑還有未儲存的修改。繼續會放棄修改並依原計畫操作，確定繼續？')) return;
@@ -100,11 +111,12 @@
         go(data.next);
       }
     } catch (err) {
-      formError(form, err.name === 'TimeoutError' ? '等待逾時，請重新整理頁面確認結果' : err.message);
+      if (err.rejected) formError(form, err.message);
+      else markUnconfirmed(form);
       setBusy(false);
       form.inert = false;
       if (orderForm) orderForm.inert = false;
-      button.disabled = false;
+      button.disabled = locked(form);
       button.textContent = label;
     }
   });
@@ -182,16 +194,55 @@
 
   // ---- 新動態提示 ----
   const pill = $('#update-pill');
-  const matchesQueue = (page, s) => String(s.pending) === page.dataset.count &&
-    String(s.last_pending_id) === page.dataset.lastId;
+  function matchesQueue(page, s) {
+    const drafts = page.querySelectorAll('.draft');
+    return drafts.length === s.pending && s.pending_ids.every((id, i) => drafts[i].id === 'draft-' + id);
+  }
+
+  async function loadPage() {
+    const page = queuePage || casePage || listPage;
+    const res = await fetch(location.href, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error();
+    const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+    const next = doc.getElementById(page.id);
+    // 截斷的 HTML 也能解析，頁尾的更新按鈕要在表單之後出現才可採用。
+    if (!next || next.dataset.caseId !== page.dataset.caseId || !doc.getElementById('update-pill')) throw new Error();
+    return next;
+  }
+
+  async function checkUnconfirmed(state) {
+    const waiting = document.querySelectorAll('form[data-unconfirmed]');
+    if (!waiting.length || pill.disabled) return;
+    // 原請求可能晚於第一次核對才寫入。版本不變時開放重試，不重複下載整頁。
+    const version = JSON.stringify(queuePage ? state.pending_ids : state.cases.map(c => c.sig));
+    if ([...waiting].every(f => f.dataset.unconfirmed === version)) return;
+    for (const form of waiting) markUnconfirmed(form);
+    const page = await loadPage();
+    if (pill.disabled) return;
+    for (const form of waiting) {
+      if (!form.isConnected || form.hasAttribute('data-stale')) continue;
+      // 核可看草稿編號，其餘操作還要核對醫囑版本、提醒編號或示範世代。
+      const current = [...page.querySelectorAll('form[data-async]')].find(f =>
+        f.getAttribute('action') === form.getAttribute('action'));
+      const valid = current && [...form.querySelectorAll('input[type=hidden]')].every(f =>
+        current.elements.namedItem(f.name)?.value === f.value);
+      if (!valid) {
+        form.removeAttribute('data-unconfirmed');
+        form.setAttribute('data-stale', '');
+        pill.hidden = false;
+        formError(form, '資料已更新，這份表單已失效。請先複製需要保留的文字，再按「有新動態」核對。');
+      } else {
+        form.dataset.unconfirmed = version;
+        $('button[type=submit]', form).disabled = false;
+        formError(form, '未確認送達，原操作可能仍在處理。請先核對資料再重試。');
+      }
+    }
+  }
 
   async function loadQueue() {
     // 下載途中可能有其他視窗核可，先核對待審狀態，過期時只重讀一次。
     for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(location.href, { signal: AbortSignal.timeout(5000) });
-      if (!res.ok) throw new Error();
-      const next = new DOMParser().parseFromString(await res.text(), 'text/html').getElementById('queue-page');
-      if (!next) throw new Error();
+      const next = await loadPage();
       if (matchesQueue(next, await refreshClinic())) return next;
     }
     throw new Error();
@@ -213,6 +264,7 @@
         const replacement = $('#' + editor.closest('.draft').id + ' textarea', next);
         if (replacement) {
           if (edited(editor)) replacement.value = editor.value;
+          if (editor.form.hasAttribute('data-unconfirmed')) markUnconfirmed(replacement.form);
           if (editor === document.activeElement) {
             const { selectionStart, selectionEnd, selectionDirection, scrollTop } = editor;
             resumeEditing = () => {
@@ -223,6 +275,7 @@
           }
         } else {
           if (edited(editor)) stale = true;
+          editor.form.removeAttribute('data-unconfirmed');
           editor.form.setAttribute('data-stale', '');
           formError(editor.form, '這份草稿已送出或作廢。可先複製文字，再更新佇列。');
         }
@@ -256,7 +309,7 @@
 
   async function refreshClinic() {
     const s = await request('/api/clinic');
-    if (!Number.isInteger(s.pending) || !Number.isInteger(s.last_pending_id) || !Array.isArray(s.cases)) {
+    if (!Array.isArray(s.pending_ids) || s.pending_ids.length !== s.pending || !Array.isArray(s.cases)) {
       throw new Error('未收到完整案例狀態');
     }
     setPending(s.pending);
@@ -331,7 +384,7 @@
   }
 
   async function poll() {
-    const results = await Promise.allSettled([refreshClinic(), refreshAlerts?.()]);
+    const results = await Promise.allSettled([refreshClinic().then(checkUnconfirmed), refreshAlerts?.()]);
     pollError.hidden = results.every((r) => r.status === 'fulfilled');
     setTimeout(poll, POLL_MS);
   }

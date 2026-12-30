@@ -40,9 +40,12 @@ def _stdin_message(user_text: str, image_path) -> bytes:
 def _structured_output(stdout: bytes):
     """取最後一個 type == result 事件的 structured_output；沒有就回 None。"""
     result = None
-    for line in stdout.decode("utf-8", "replace").splitlines():
+    # 只有實際換行才分隔事件，JSON 字串本身可以包含 Unicode 分行符。
+    for line in stdout.split(b"\n"):
         try:
-            event = json.loads(line)
+            event = json.loads(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            return None
         except ValueError:
             continue
         if isinstance(event, dict) and event.get("type") == "result":
@@ -50,7 +53,14 @@ def _structured_output(stdout: bytes):
     if result is None or result.get("is_error"):
         return None
     output = result.get("structured_output")
-    return output if isinstance(output, dict) else None
+    if not isinstance(output, dict):
+        return None
+    try:
+        # JSON 跳脫序列仍可能解出無法寫入 SQLite 的單獨代理碼。
+        json.dumps(output, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return output
 
 
 def ask(system: str, user_text: str, schema: dict, image_path: str | None = None,

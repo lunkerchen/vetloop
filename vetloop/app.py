@@ -73,9 +73,9 @@ def clinic_status_label(status, revising) -> str:
 
 
 def pending_stats(conn):
-    """醫囑更新時回覆草稿會換新 id，筆數可能不變。"""
-    return conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM drafts"
-                        " WHERE status = 'pending' AND kind != 'plan' AND body IS NOT NULL").fetchone()
+    """重啟復原的草稿可能比其他項目更早，筆數與最大 id 都可能不變。"""
+    return [row[0] for row in conn.execute(
+        "SELECT id FROM drafts WHERE status = 'pending' AND kind != 'plan' AND body IS NOT NULL ORDER BY id")]
 
 
 def case_state(conn, case_id) -> dict:
@@ -177,8 +177,8 @@ def clinic_state(conn) -> dict:
               "last": _fmt(c["last_at"], "%m/%d %H:%M") or "—",
               "sig": clinic_sig(flows.order_version(c, c["plan_id"]), c["message_id"], c["ready"], c["provisional"])}
              for c in rows]
-    pending, last_id = pending_stats(conn)
-    return {"cases": cases, "pending": pending, "last_pending_id": last_id}
+    ids = pending_stats(conn)
+    return {"cases": cases, "pending": len(ids), "last_pending_id": ids[-1] if ids else 0, "pending_ids": ids}
 
 
 def _read_image(file):
@@ -300,7 +300,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         return _fmt(iso, "%H:%M")
 
     def render_clinic(template, **context):
-        pending = len(context["drafts"]) if "drafts" in context else pending_stats(get_db())[0]
+        pending = len(context["drafts"]) if "drafts" in context else len(pending_stats(get_db()))
         return render_template(template, pending=pending, **context)
 
     # ---- 首頁與飼主手機 ----
@@ -316,7 +316,13 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     @app.get("/api/case/<int:case_id>")
     @_read_snapshot
     def api_case(case_id):
-        return jsonify(case_state(get_db(), case_id))
+        response = jsonify(case_state(get_db(), case_id))
+        if request.method in ("GET", "HEAD"):
+            # 只比對飼主可見的完整回應，不把待審資料或醫囑版本帶進手機輪詢。
+            response.cache_control.no_store = True
+            response.add_etag()
+            response.make_conditional(request)
+        return response
 
     def post_result(case_id):
         # 手機收到回條後才讀最新對話。舊版呼叫仍直接取得完整狀態。
@@ -457,9 +463,13 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
 
     @app.post("/clinic/reset")
     def reset():
+        expected = request.form.get("case_gen")
         conn = get_db()
         # 上傳也先拿寫入鎖。重設提交後只清理舊檔，避免刪到下一輪剛上傳的照片。
         conn.execute("BEGIN IMMEDIATE")
+        if expected is not None and expected != get_case(conn, 1)["gen"]:
+            conn.rollback()
+            raise ValueError("示範資料已經重設，請重新整理後再操作。")
         old_files = [f for f in current_app.config["UPLOAD_DIR"].glob("*") if UPLOAD_NAME.fullmatch(f.name)]
         db.reset_demo(conn)
         for f in old_files:

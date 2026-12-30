@@ -33,6 +33,7 @@
     const post = opts.method === 'POST';
     if (post) opts.headers = { ...opts.headers, Prefer: 'return=minimal' };
     const res = await fetch(url, { ...opts, signal: opts.signal || AbortSignal.timeout(5000) });
+    if (res.status === 304 && opts.headers?.['If-None-Match']) return null;
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new Error(data?.error || `發生錯誤（${res.status}）`);
     if (post && data?.ok === true) return;
@@ -43,6 +44,7 @@
         !data.fields.every(f => f?.key) || !data.reminders.every(r => r?.id)) {
       throw new Error('回應不完整，請先確認對話是否更新，再試一次。');
     }
+    if (!post) data.etag = res.headers.get('ETag');
     return data;
   }
 
@@ -191,11 +193,18 @@
     if (image) URL.revokeObjectURL(image);
   }
 
+  // 清空後重新輸入是新回報，不必等下一次完整輪詢。暫改幾個字再復原仍可重試。
+  function syncEmptyComposer() {
+    if (input.value || attached) return;
+    retry = null;
+    if (state) composerGen = state.case.gen;
+  }
+
   function update(next) {
     sync.hidden = true;
     while (pending.length) removePending();
     state = next;
-    if (!input.value && !attached) composerGen = next.case.gen;
+    syncEmptyComposer();
     renderPanel();
     renderChat();
   }
@@ -204,10 +213,13 @@
     if (sending) return;
     const mine = ++pollId;
     try {
-      const next = await api(`/api/case/${caseId}`);
+      // 有收件回條但對話尚未同步時要重讀，即使這是重試同一則訊息。
+      const tag = !pending.length && state?.etag;
+      const next = await api(`/api/case/${caseId}`, tag ? { headers: { 'If-None-Match': tag } } : {});
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
-      update(next);
+      if (next) update(next);
+      else sync.hidden = true;
     } catch {
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
@@ -283,6 +295,7 @@
     const thumb = $('attach-thumb');
     if (attached) URL.revokeObjectURL(thumb.src);
     attached = file;
+    syncEmptyComposer();
     $('attach-chip').hidden = !file;
     if (file) thumb.src = URL.createObjectURL(file);
     else thumb.removeAttribute('src');
@@ -323,8 +336,7 @@
   }
 
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
-  // 清空後重新輸入是新回報。暫改幾個字再復原，仍可用原識別碼重試。
-  input.addEventListener('input', () => { if (!input.value && !attached) retry = null; });
+  input.addEventListener('input', syncEmptyComposer);
   addEventListener('beforeunload', e => {
     if (!sending && !input.value.trim() && !attached) return;
     e.preventDefault();

@@ -757,6 +757,11 @@ def _check_reply_meds(text, names):
                          "核可新計畫後提醒會跟著換")
 
 
+def _draft_text(value):
+    # textarea 會統一換行符號，包含舊草稿裡的 CR 與 CRLF。
+    return (value or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+
+
 def approve_draft(conn, draft_id, final_text, now=None):
     """獸醫核可：把（可能改過的）文字送給飼主。plan 草稿另外建提醒並進入照護中。"""
     draft = conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
@@ -766,7 +771,7 @@ def approve_draft(conn, draft_id, final_text, now=None):
         raise ValueError("這份草稿已經送出")
     if draft["body"] is None:
         raise ValueError("這份草稿尚未完成，請稍後重新整理")
-    final = (final_text or "").strip()
+    final = _draft_text(final_text)
     if not final:
         raise ValueError("內容不可空白")
     case_id = draft["case_id"]
@@ -774,7 +779,7 @@ def approve_draft(conn, draft_id, final_text, now=None):
     if draft["kind"] == "plan" and not draft["order_json"]:
         raise ValueError("這份計畫沒有對應的醫囑")
     # 計畫和提醒都從同一份醫囑產生；改了計畫文字，提醒就會和飼主看到的計畫對不上
-    if draft["kind"] == "plan" and final != (draft["body"] or "").strip():
+    if draft["kind"] == "plan" and final != _draft_text(draft["body"]):
         raise ValueError("照護計畫不能直接改字；用藥、飲食或回診要修改，請改醫囑重新產生計畫")
     checked = None
     if draft["kind"] != "plan":
@@ -793,7 +798,7 @@ def _send_approved(conn, case, draft, final, now):
     # 條件式更新：兩個人同時核可時，只有一個會成功，另一個不能再送一次訊息
     changed = conn.execute(
         "UPDATE drafts SET status = 'sent', edited = ?, sent_at = ? WHERE id = ? AND status = 'pending'",
-        (int(final != (draft["body"] or "").strip()), db.iso(now), draft_id)).rowcount
+        (int(final != _draft_text(draft["body"])), db.iso(now), draft_id)).rowcount
     if changed != 1:
         raise ValueError("這份草稿已經送出")
     if draft["kind"] == "plan":

@@ -406,6 +406,32 @@ class UploadTest(AppTest):
 
 
 class ErrorAndPageTest(AppTest):
+    def test_readonly_plan_accepts_browser_line_endings_but_not_edits(self):
+        self.reach_submitted()
+        self.use(steps={"steps": ["記錄飲食\r\n並留意活動力"]})
+        form = {"med_name": "測試甲", "med_times": "1", "med_timing": "隨餐", "med_days": "2",
+                "note": "記錄飲食\n並留意活動力"}
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=form).status_code, 200)
+        plan = self.draft_id(self.get_ok("/clinic/case/1"))
+        url = f"/clinic/draft/{plan}/approve"
+        text = self.plan_body(plan).replace("\r\n", "\n")
+        self.assertIn("記錄飲食\n並留意活動力", text)
+        self.assertEqual(self.client.post(url, data={"final_text": text + "多一行"}).status_code, 400)
+        self.assertEqual(self.client.post(url, data={"final_text": text}).status_code, 200)
+        self.assertEqual(self.sql("SELECT edited FROM drafts WHERE id = ?", (plan,))[0]["edited"], 0)
+        self.assertIn(text, self.state()["messages"][-1]["text"])
+
+    def test_unedited_multiline_reply_is_not_marked_as_rewritten(self):
+        self.reach_in_care()
+        self.use(reply={**REPLY, "reply": "收到。\r謝謝您。\r\n請保持聯絡。"})
+        self.say("今天的回報")
+        draft = self.draft_id(self.get_ok("/clinic/queue"))
+        text = "收到。\n謝謝您。\n請保持聯絡。"
+        result = self.client.post(f"/clinic/draft/{draft}/approve", data={"final_text": text})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(self.sql("SELECT edited FROM drafts WHERE id = ?", (draft,))[0]["edited"], 0)
+        self.assertIn(text, self.state()["messages"][-1]["text"])
+
     def test_older_confirmation_is_held_while_correction_is_still_running_even_without_prompt_id(self):
         self.use(extract=extract(FULL_FIELDS))
         self.say(ALL_SAID)
@@ -1276,6 +1302,44 @@ class ReviseOrderAppTest(AppTest):
 
 
 class MessageRetryTest(AppTest):
+    def test_poll_skips_unchanged_body_but_not_other_cases_posts_or_reset(self):
+        url = "/api/case/1"
+        first = self.client.get(url)
+        tag = first.headers.get("ETag")
+        self.assertTrue(tag)
+        headers = {"If-None-Match": tag}
+        same = self.client.get(url, headers=headers)
+        self.assertEqual((same.status_code, same.data, same.headers.get("ETag")), (304, b"", tag))
+        self.assertEqual(self.client.get("/api/case/2", headers=headers).status_code, 200)
+        self.assertEqual(self.client.get(url).get_json(), first.get_json())
+        result = self.client.post(url + "/message", data={"text": "誤食"}, headers=headers)
+        self.assertEqual(result.status_code, 200)
+        changed = self.client.get(url, headers=headers)
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotEqual(changed.headers.get("ETag"), tag)
+        self.assertEqual(changed.get_json(), result.get_json())
+        self.client.post("/clinic/reset")
+        reset = self.client.get(url, headers=headers)
+        self.assertEqual(reset.status_code, 200)
+        self.assertNotEqual(reset.get_json()["case"]["gen"], first.get_json()["case"]["gen"])
+
+    def test_poll_tag_tracks_only_information_visible_on_the_phone(self):
+        self.reach_in_care()
+        url = "/api/case/1"
+        tag = self.client.get(url).headers.get("ETag")
+        self.assertTrue(tag)
+        self.use(steps=STEPS_REVISED)
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=REVISED_FORM).status_code, 200)
+        self.assertEqual(self.client.get(url, headers={"If-None-Match": tag}).status_code, 304)
+        self.client.post("/clinic/case/1/fast-forward")
+        reminder = self.client.get(url, headers={"If-None-Match": tag})
+        self.assertEqual(reminder.status_code, 200)
+        sent = next(r for r in reminder.get_json()["reminders"] if r["sent_at"])
+        self.assertEqual(self.act("ack", sent["id"]).status_code, 200)
+        updated = self.client.get(url, headers={"If-None-Match": reminder.headers["ETag"]})
+        self.assertEqual(updated.status_code, 200)
+        self.assertTrue(next(r["acked_at"] for r in updated.get_json()["reminders"] if r["id"] == sent["id"]))
+
     def setUp(self):
         super().setUp()
         self.gen = self.sql("SELECT gen FROM cases WHERE id=1")[0][0]
@@ -1362,6 +1426,29 @@ class MessageRetryTest(AppTest):
 
 
 class InterruptionTest(AppTest):
+    def test_queue_detects_recovery_with_the_same_count_and_last_id(self):
+        self.reach_in_care()
+        self.use(reply=self.interrupt)
+        with self.assertRaises(SystemExit):
+            self.say("中斷的回報")
+        self.use(reply=REPLY)
+        self.say("先處理這筆")
+        self.say("繼續編輯這筆")
+        oldest, sent, newest = [row["id"] for row in self.sql(
+            "SELECT id FROM drafts WHERE status='pending' ORDER BY id")]
+        before = self.client.get("/api/clinic").get_json()
+        self.assertEqual(self.client.post(f"/clinic/draft/{sent}/approve",
+                                          data={"final_text": "收到，謝謝您。"}).status_code, 200)
+        self.restart()
+        after = self.client.get("/api/clinic").get_json()
+        self.assertEqual((before["pending"], before["last_pending_id"]), (2, newest))
+        self.assertEqual((after["pending"], after["last_pending_id"]), (2, newest))
+        self.assertNotEqual(before.get("pending_ids"), after.get("pending_ids"))
+        self.assertEqual(before["pending_ids"], [sent, newest])
+        self.assertEqual(after["pending_ids"], [oldest, newest])
+        self.assertEqual(re.findall(r"<blockquote>(.*?)</blockquote>", self.get_ok("/clinic/queue")),
+                         ["中斷的回報", "繼續編輯這筆"])
+
     def test_explicit_chief_correction_cannot_be_dropped_after_timeout_or_restart(self):
         corrections = ("狀況要更正，是拉肚子不是吐", "這個狀況要更正，是拉肚子", "這個狀況需要更正，是拉肚子",
                        "這個狀況要修改，是拉肚子", "這個狀況需要修改，是拉肚子", "我要修改這個狀況，是拉肚子",
@@ -1585,6 +1672,36 @@ class InterruptionTest(AppTest):
 
 class ResetTest(AppTest):
     """gpt-6.1-sol 第 4 次 P1：重設後手機與醫院頁靠 id 和 sig 判斷重畫，不能和上一輪撞在一起。"""
+
+    def test_stale_reset_cannot_clear_reports_or_photos_from_the_next_demo(self):
+        original = self.state()["case"]["gen"]
+        form = {"case_gen": original}
+        html = self.get_ok("/clinic")
+        self.assertEqual(self.client.post("/clinic/reset", data=form).status_code, 200)
+        response = self.say("誤食後的新回報", image=True)
+        self.assertEqual(response.status_code, 200)
+        before = response.get_json()
+        stale = self.client.post("/clinic/reset", data=form)
+        self.assertEqual(stale.status_code, 400)
+        self.assertIn("重設", stale.get_json()["error"])
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.fetch(before["photo"]), (200, PNG))
+        self.assertEqual(self.client.get("/api/alerts").get_json()["unseen"], 1)
+        self.assertIn(f'name="case_gen" value="{original}"', html)
+
+    def test_repeated_reset_from_two_windows_only_advances_once(self):
+        generation = self.state()["case"]["gen"]
+        barrier = threading.Barrier(2)
+        statuses = []
+
+        def reset(_):
+            client = self.app.test_client()
+            barrier.wait(5)
+            statuses.append(client.post("/clinic/reset", data={"case_gen": generation}).status_code)
+
+        self.run_threads(reset, 2)
+        self.assertEqual(sorted(statuses), [200, 400])
+        self.assertNotEqual(generation, self.state()["case"]["gen"])
 
     def test_reset_cleanup_does_not_remove_the_next_cases_upload(self):
         self.use(extract=extract({}), photo={"description": "一個白點"})
