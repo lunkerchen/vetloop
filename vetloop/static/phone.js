@@ -11,7 +11,7 @@
 
   let state = null;     // 最近一次的 /api/case/<id>
   let sending = false;  // 有 POST 在等 LLM：暫停輪詢，免得跟本地泡泡重複
-  let pending = null;   // {text, image}：先畫上去的飼主泡泡
+  const pending = [];   // 送出中或已收件，讀到最新對話才移除
   let retry = null;
   let composerGen = app.dataset.caseGen;
   let attached = null;  // 選好、還沒送的照片 File
@@ -29,10 +29,13 @@
     return e;
   };
 
-  async function api(url, opts = {}, timeout = 5000) {
-    const res = await fetch(url, { ...opts, signal: AbortSignal.timeout(timeout) });
+  async function api(url, opts = {}) {
+    const post = opts.method === 'POST';
+    if (post) opts.headers = { ...opts.headers, Prefer: 'return=minimal' };
+    const res = await fetch(url, { ...opts, signal: opts.signal || AbortSignal.timeout(5000) });
     const data = await res.json().catch(() => null);
     if (!res.ok) throw new Error(data?.error || `發生錯誤（${res.status}）`);
+    if (post && data?.ok === true) return;
     // 收到成功狀態碼時，回應本文仍可能中途斷線。確認可顯示才替換舊對話、清除原稿。
     if (data?.case?.id !== Number(caseId) || !data.case.gen ||
         !['messages', 'fields', 'reminders', 'notes'].every(k => Array.isArray(data[k])) ||
@@ -68,7 +71,7 @@
   // ---- 聊天 ----
   function textBlock(text) {
     const box = el('div', 'text');
-    const note = state.notes.find((n) => text.includes(n)); // 提示文字用小字，但完整顯示
+    const note = state?.notes.find((n) => text.includes(n)); // 提示文字用小字，但完整顯示
     if (!note) { box.append(el('div', null, text)); return box; }
     const i = text.indexOf(note);
     const before = text.slice(0, i).replace(/\s+$/, ''), after = text.slice(i + note.length).trim();
@@ -101,7 +104,7 @@
       for (const a of m.actions) {
         const btn = el('button', `chip${a.action === 'confirm' || a.action === 'ack' ? ' primary' : ''}`, a.label);
         btn.type = 'button';
-        btn.disabled = sending || !isLive(a, m);
+        btn.disabled = pending.length > 0 || !isLive(a, m);
         btn.addEventListener('click', () => act(a, m.id));
         quick.append(btn);
       }
@@ -127,22 +130,22 @@
   resize.observe(list);
 
   function renderChat() {
-    if (!state) return;
-    const sig = state.messages.map((m) => m.id + ':' + m.actions.map((a) => +isLive(a, m)).join('')).join('|')
-      + '#' + (pending ? pending.text + (pending.image ? '+img' : '') : '') + sending;
+    const messages = state?.messages || [];
+    const sig = messages.map((m) => m.id + ':' + m.actions.map((a) => +isLive(a, m)).join('')).join('|')
+      + '#' + pending.length + sending;
     if (sig === lastSig) return;
     lastSig = sig;
     const rows = [];
     let date;
-    for (const m of state.messages) {
+    for (const m of messages) {
       if (m.date && m.date !== date) rows.push(el('div', 'day-pill', m.date));
       date = m.date;
       rows.push(bubble(m));
     }
-    if (pending) {
+    for (const { text, image } of pending) {
       const b = el('div', 'bubble');
-      if (pending.image) { const img = el('img', 'photo'); img.src = pending.image; b.append(img); }
-      if (pending.text) b.append(textBlock(pending.text));
+      if (image) { const img = el('img', 'photo'); img.src = image; img.alt = '飼主上傳的照片'; b.append(img); }
+      if (text) b.append(textBlock(text));
       const row = el('div', 'row owner');
       const line = el('div', 'line');
       line.append(b);
@@ -179,11 +182,18 @@
     desc.classList.toggle('empty', !state.photo);
     const photo = $('panel-photo');
     photo.hidden = !state.photo;
-    if (state.photo && photo.getAttribute('src') !== state.photo) photo.src = state.photo;
+    if (!state.photo) photo.removeAttribute('src');
+    else if (photo.getAttribute('src') !== state.photo) photo.src = state.photo;
+  }
+
+  function removePending() {
+    const { image } = pending.pop();
+    if (image) URL.revokeObjectURL(image);
   }
 
   function update(next) {
     sync.hidden = true;
+    while (pending.length) removePending();
     state = next;
     if (!input.value && !attached) composerGen = next.case.gen;
     renderPanel();
@@ -201,6 +211,7 @@
     } catch {
       if (mine <= appliedPoll) return;
       appliedPoll = mine;
+      if (pending.length) return;
       const message = state ? '對話未同步，正在重新連線…' : '無法載入對話，正在重新連線…';
       if (sync.textContent !== message) sync.textContent = message;
       sync.hidden = false;
@@ -218,22 +229,52 @@
     toast.hidden = true;
     setBusy(true);
     appliedPoll = pollId;
-    pending = pendingMsg;
+    pending.push(pendingMsg);
     lastSig = '';
     renderChat();
-    let next = null;
+    const wait = new AbortController();
+    const deadline = setTimeout(() => wait.abort(new DOMException('等待逾時', 'TimeoutError')), POST_TIMEOUT_MS);
+    let stop;
+    const slow = setTimeout(() => {
+      sync.hidden = false;
+      sync.textContent = '仍在等候回應。停止等待不會撤回訊息。';
+      // 獨立按鈕，連點第二下不會變成送出尚未寫完的原稿。
+      stop = el('button', 'chip', '停止等待');
+      stop.type = 'button';
+      stop.onclick = () => wait.abort();
+      demoBtn.after(stop);
+    }, 10000);
+    let received = false;
     try {
-      next = await request();
+      await request(wait.signal);
+      received = true;
     } catch (e) {
-      showToast(e.name === 'TimeoutError' ? '等太久了，請稍後再看看對話是否已更新'
+      showToast(wait.signal.reason?.name === 'TimeoutError' ? '等太久了，請稍後再看看對話是否已更新'
+        : wait.signal.aborted ? '已停止等待，請先確認對話是否已更新再重試。'
         : e instanceof TypeError ? '連線中斷，請確認對話是否已更新再重試。' : e.message);
+      removePending();
       onError?.();
+    } finally {
+      clearTimeout(slow);
+      clearTimeout(deadline);
+      stop?.remove();
+      sync.hidden = true;
     }
-    pending = null;
+    let next;
+    if (received) {
+      // POST 回程中可能已重設示範。重新讀取最新案例，失敗時也不能把收件成功誤判成待重送。
+      try { next = await api(`/api/case/${caseId}`); }
+      catch { /* 由輪詢繼續讀取，保留已收件的回報。 */ }
+    }
+    if (!next && pending.length) {
+      sync.textContent = '已收件，正在重新同步對話…';
+      sync.hidden = false;
+    }
     lastSig = '';
     setBusy(false);
     if (next) update(next); else renderChat();
-    if (!input.disabled) input.focus();
+    // 在動作按鈕連按 Enter，不能把焦點帶回還沒寫完的原稿。
+    if (received && !input.value && !attached) input.focus();
   }
 
   function setAttachment(file) {
@@ -268,22 +309,27 @@
     input.value = '';
     setAttachment(null);
     await run({ text, image: preview },
-      () => api(`/api/case/${caseId}/message`, { method: 'POST', body: form }, POST_TIMEOUT_MS),
+      signal => api(`/api/case/${caseId}/message`, { method: 'POST', body: form, signal }),
       () => { retry = { id, text, file }; input.value = text; setAttachment(file); });
-    if (preview) URL.revokeObjectURL(preview);
   }
 
   async function act(action, messageId) {
     if (sending) return;
     await run({ text: action.label },
-      () => api(`/api/case/${caseId}/action`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+      signal => api(`/api/case/${caseId}/action`, {
+        method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: action.action, reminder_id: action.reminder_id ?? null, prompt_id: messageId }),
-      }, POST_TIMEOUT_MS));
+      }));
   }
 
   $('composer').addEventListener('submit', (e) => { e.preventDefault(); send(); });
-  input.addEventListener('input', () => { retry = null; });
+  // 清空後重新輸入是新回報。暫改幾個字再復原，仍可用原識別碼重試。
+  input.addEventListener('input', () => { if (!input.value && !attached) retry = null; });
+  addEventListener('beforeunload', e => {
+    if (!sending && !input.value.trim() && !attached) return;
+    e.preventDefault();
+    e.returnValue = true;
+  });
   input.addEventListener('keydown', (e) => {
     // 注音／拼音選字時的 Enter 是選字，不是送出
     if (e.key === 'Enter' && (e.isComposing || e.keyCode === 229)) e.preventDefault();

@@ -318,6 +318,12 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
     def api_case(case_id):
         return jsonify(case_state(get_db(), case_id))
 
+    def post_result(case_id):
+        # 手機收到回條後才讀最新對話。舊版呼叫仍直接取得完整狀態。
+        if request.headers.get("Prefer") == "return=minimal":
+            return jsonify(ok=True)
+        return api_case(case_id)
+
     @app.post("/api/case/<int:case_id>/message")
     def post_message(case_id):
         conn = get_db()
@@ -334,7 +340,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
             if _new_message(conn, get_case(conn, case_id), text, ext, data):
                 path = _save_image(ext, data) if image else None
                 flows.owner_message(conn, case_id, text, str(path) if path else None)
-        return api_case(case_id)
+        return post_result(case_id)
 
     @app.post("/api/case/<int:case_id>/action")
     def post_action(case_id):
@@ -342,7 +348,7 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         data = request.get_json(silent=True)
         data = data if isinstance(data, dict) else {}
         flows.owner_action(conn, case_id, data.get("action"), data.get("reminder_id"), prompt_id=data.get("prompt_id"))
-        return api_case(case_id)
+        return post_result(case_id)
 
     @app.get("/uploads/<name>")
     def uploads(name):
@@ -391,6 +397,12 @@ def create_app(db_path=None, start_ticker=True) -> Flask:
         order = json.loads(case["order_json"]) if case["order_json"] else None
         revision = json.loads(case["revision_json"]) if case["revision_json"] else None
         summary = _clinic_summary(case["summary"], state["messages"])
+        for reminder in state["reminders"]:
+            if reminder["kind"] == "med":
+                # 從該次提醒取藥名與時機，不能拿後來換過的醫囑替舊回報加標籤。
+                text = reminder["text"].removesuffix(f"（{case['vet_name']}醫囑）\n{SHORT_NOTE}")
+                reminder["kind_label"] = text.partition("：")[2] or text
+                reminder["acked"] = _fmt(reminder["acked_at"], "%m/%d %H:%M")
         # 計畫左邊的「醫囑原文」要是產生這份草稿的那一版：照護中的新版計畫對的是 revision，不是現行醫囑
         plan = {**dict(plan), "ready": plan["body"] is not None,
                 "flags": json.loads(plan["flags"] or "[]"), "sent": _fmt(plan["sent_at"], "%m/%d %H:%M"),

@@ -290,6 +290,17 @@ class DemoScriptTest(AppTest):
 
 
 class EmergencyTest(AppTest):
+    def test_split_emergency_terms_route_without_ai_and_preserve_the_owner_message(self):
+        self.use(extract=extract({}), photo={"description": "不應呼叫"})
+        for text in ("今天呼吸 困難", "吃了\n一顆巧克力", "尿　不出來"):
+            with self.subTest(text=text):
+                response = self.say(text, image=True).get_json()
+                self.assertIn("請立即致電", response["messages"][-1]["text"])
+                self.assertEqual(response["messages"][-2]["text"], text)
+                self.assertTrue(self.client.get("/api/alerts").get_json()["alerts"][0]["text"].endswith(text))
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.client.get("/api/alerts").get_json()["unseen"], 3)
+
     def test_unread_alerts_survive_the_recent_history_limit(self):
         for i in range(21):
             self.assertEqual(self.say(f"誤食，通知 {i}").status_code, 200)
@@ -509,6 +520,34 @@ class ErrorAndPageTest(AppTest):
             self.assertEqual(self.client.post("/api/case/1/action",
                                                json={"action": action, "prompt_id": current}).status_code, 200)
         self.assertEqual(self.state()["case"]["status"], "submitted")
+
+    def test_clinic_distinguishes_same_slot_medicines_and_next_day_reports(self):
+        self.reach_submitted()
+        form = {"med_name": ["測試甲", "測試乙"], "med_times": ["1", "1"],
+                "med_timing": ["隨餐", "飯後"], "med_days": ["1", "1"], "recheck_days": "2"}
+        self.use(steps={"steps": ["2 天後回診"]})
+        self.assertEqual(self.client.post("/clinic/case/1/order", data=form).status_code, 200)
+        plan = self.sql("SELECT id FROM drafts WHERE kind = 'plan'")[0]["id"]
+        now = app_module.datetime(2026, 12, 30, 7, tzinfo=db.TZ)
+        with mock.patch.object(db, "now", return_value=now):
+            self.assertEqual(self.client.post(f"/clinic/draft/{plan}/approve",
+                                              data={"final_text": self.plan_body(plan)}).status_code, 200)
+        for hour in (8, 9):  # 第一筆準時送，第二筆補送
+            with mock.patch.object(db, "now", return_value=now.replace(hour=hour)):
+                self.assertEqual(self.client.post("/clinic/case/1/fast-forward").status_code, 200)
+        second = self.state()["reminders"][1]
+        with mock.patch.object(db, "now", return_value=now.replace(day=31, hour=6)):
+            self.assertEqual(self.act("ack", second["id"]).status_code, 200)
+        html = self.get_ok("/clinic/case/1").split('<table class="rem">')[1].split("</table>")[0]
+        rows = re.findall(r"<tr class=.*?</tr>", html, re.S)
+        self.assertEqual(len(rows), 3)
+        self.assertIn("測試甲，隨餐", rows[0])
+        self.assertNotIn("已餵", rows[0])
+        self.assertIn("測試乙，飯後", rows[1])
+        self.assertIn("已餵 12/31 06:00", rows[1])
+        self.assertIn("回診提醒", rows[2])
+        self.assertNotIn("測試乙", rows[2])
+        self.assertNotIn(guardrail.SHORT_NOTE, html)
 
     def test_fast_forward_cannot_skip_to_a_different_reminder(self):
         self.reach_in_care()
@@ -1246,6 +1285,25 @@ class MessageRetryTest(AppTest):
         if photo:
             data["image"] = (io.BytesIO(photo), "photo.png")
         return (client or self.client).post("/api/case/1/message", data=data)
+
+    def test_phone_can_request_a_receipt_without_rebuilding_the_chat_twice(self):
+        self.use(extract=extract(FULL_FIELDS), summary=SUMMARY)
+        headers = {"Prefer": "return=minimal"}
+        data = {"text": ALL_SAID, "case_gen": self.gen, "request_id": "d" * 32}
+        with mock.patch.object(app_module, "case_state", wraps=app_module.case_state) as build:
+            for _ in range(2):
+                r = self.client.post("/api/case/1/message", headers=headers, data=data)
+                self.assertEqual(r.get_json(), {"ok": True})
+            r = self.client.post("/api/case/1/action", headers=headers, json={"action": "confirm"})
+            self.assertEqual(r.get_json(), {"ok": True})
+            build.assert_not_called()
+        latest = self.client.get("/api/case/1", headers=headers).get_json()
+        self.assertEqual(latest["case"]["status"], "submitted")
+        self.assertEqual([m["text"] for m in latest["messages"]].count(ALL_SAID), 1)
+        rejected = self.client.post("/api/case/1/action", headers=headers, json={"action": "confirm"})
+        self.assertEqual(rejected.status_code, 400)
+        self.assertIn("error", rejected.get_json())
+        self.assertIn("messages", self.say("後續回報").get_json())
 
     def test_retry_after_lost_response_reuses_the_report_and_its_photo(self):
         self.reach_in_care()

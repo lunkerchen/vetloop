@@ -751,6 +751,12 @@ def plan_header(vet, revising, cancelled):
             + "之後照這份醫囑提醒您。")
 
 
+def _check_reply_meds(text, names):
+    if changes := guardrail.med_change(text, names):
+        raise ValueError(f"回覆提到改藥（{'、'.join(changes)}）。提醒是照醫囑排的，要改請到案例頁「修改醫囑」，"
+                         "核可新計畫後提醒會跟著換")
+
+
 def approve_draft(conn, draft_id, final_text, now=None):
     """獸醫核可：把（可能改過的）文字送給飼主。plan 草稿另外建提醒並進入照護中。"""
     draft = conn.execute("SELECT * FROM drafts WHERE id = ?", (draft_id,)).fetchone()
@@ -763,28 +769,32 @@ def approve_draft(conn, draft_id, final_text, now=None):
     final = (final_text or "").strip()
     if not final:
         raise ValueError("內容不可空白")
-    now = _when(now)
     case_id = draft["case_id"]
     case = _case(conn, case_id)
-    vet = case["vet_name"]
     if draft["kind"] == "plan" and not draft["order_json"]:
         raise ValueError("這份計畫沒有對應的醫囑")
     # 計畫和提醒都從同一份醫囑產生；改了計畫文字，提醒就會和飼主看到的計畫對不上
     if draft["kind"] == "plan" and final != (draft["body"] or "").strip():
         raise ValueError("照護計畫不能直接改字；用藥、飲食或回診要修改，請改醫囑重新產生計畫")
-    # 追蹤回覆不能用來改藥：提醒是照醫囑排的，回覆寫「停藥」只會讓飼主收到互相矛盾的指示。
-    # 在拿寫入鎖之前檢查，擋下時什麼都不寫，草稿維持 pending
-    if draft["kind"] != "plan" and (changes := guardrail.med_change(final, _med_names_ever(conn, case_id))):
-        raise ValueError(f"回覆提到改藥（{'、'.join(changes)}）。提醒是照醫囑排的，要改請到案例頁「修改醫囑」，"
-                         "核可新計畫後提醒會跟著換")
+    checked = None
+    if draft["kind"] != "plan":
+        checked = _med_names_ever(conn, case_id)
+        _check_reply_meds(final, checked)
+    with conn:
+        _begin(conn)
+        # 等鎖時另一個視窗可能剛核可首份醫囑，原本不認得的藥名要再檢查。
+        if checked is not None and (current := _med_names_ever(conn, case_id)) != checked:
+            _check_reply_meds(final, current)
+        _send_approved(conn, case, draft, final, _when(now))
 
+
+def _send_approved(conn, case, draft, final, now):
+    case_id, vet, draft_id = case["id"], case["vet_name"], draft["id"]
     # 條件式更新：兩個人同時核可時，只有一個會成功，另一個不能再送一次訊息
-    _begin(conn)
     changed = conn.execute(
         "UPDATE drafts SET status = 'sent', edited = ?, sent_at = ? WHERE id = ? AND status = 'pending'",
         (int(final != (draft["body"] or "").strip()), db.iso(now), draft_id)).rowcount
     if changed != 1:
-        conn.rollback()
         raise ValueError("這份草稿已經送出")
     if draft["kind"] == "plan":
         # 計畫必須是目前這一版醫囑產生的，提醒也照同一版建立，計畫和提醒才不會對不上。
@@ -799,7 +809,6 @@ def approve_draft(conn, draft_id, final_text, now=None):
                 "UPDATE cases SET status = 'in_care' WHERE id = ? AND status = 'ordered' AND order_json = ?",
                 (case_id, draft["order_json"])).rowcount
         if moved != 1:
-            conn.rollback()
             raise ValueError("醫囑已經更新，請重新整理" if revising else "醫囑已經更新，或這個案例的計畫已經核可，請重新整理")
         conn.execute("DELETE FROM drafts WHERE case_id = ? AND kind = 'plan' AND status = 'pending'", (case_id,))
         cancelled = 0
@@ -824,14 +833,12 @@ def approve_draft(conn, draft_id, final_text, now=None):
         retired, pending = _off_order_meds(conn, case_id, final)
         if retired or pending:
             first_plan = not retired and _case(conn, case_id)["status"] == "ordered"
-            conn.rollback()
             if first_plan:
                 raise ValueError(f"回覆提到醫囑的藥（{'、'.join(pending)}），首份照護計畫還沒核可，請先到案例頁核可")
             raise ValueError(
                 f"回覆提到現行醫囑已經沒有的藥（{'、'.join(retired)}），醫囑已更新，請照現行醫囑改寫" if retired else
                 f"回覆提到新版醫囑的藥（{'、'.join(pending)}），新版還沒核可；請先到案例頁核可新的照護計畫，提醒才會跟著換")
         _say(conn, case_id, "vet", f"{final}\n（{vet}已確認）\n{SHORT_NOTE}", at=now)
-    conn.commit()
 
 
 def _med_names(order_text) -> set[str]:
@@ -904,9 +911,8 @@ def tick(conn, now=None) -> int:
     now = _when(now)
     due = [r for r in conn.execute("SELECT * FROM reminders WHERE sent_at IS NULL ORDER BY due_at, id")
            if datetime.fromisoformat(r["due_at"]) <= now]
-    sent = sum(_send_reminder(conn, reminder, now) for reminder in due)
-    conn.commit()
-    return sent
+    with conn:
+        return sum(_send_reminder(conn, reminder, now) for reminder in due)
 
 
 def fast_forward(conn, case_id, *, expected_id=None) -> bool:

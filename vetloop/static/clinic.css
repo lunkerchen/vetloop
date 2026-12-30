@@ -154,7 +154,10 @@ label.block { margin-bottom: 12px; }
 .log-system .log-text { color: var(--muted); }
 .log img { width: 140px; margin-bottom: 6px; border-radius: 10px; }
 .log time { color: var(--muted); font-size: 14px; text-align: right; }
-.rem th, .rem td { font-size: 16px; }
+.rem { table-layout: fixed; }
+.rem th, .rem td { font-size: 16px; vertical-align: top; }
+.rem th:nth-child(2) { width: 32%; }
+.rem td:not(:nth-child(2)) { overflow-wrap: normal; word-break: keep-all; }
 .rem tr.done td { color: var(--muted); }
 
 /* 佇列 */
@@ -218,6 +221,16 @@ label.block { margin-bottom: 12px; }
   .log-body { grid-column: 1 / -1; grid-row: 2; }
   .rem th, .rem td { padding: 8px 4px; font-size: 14px; }
   .update-pill { width: max-content; max-width: calc(100% - 24px); }
+}
+
+@media (max-width: 520px) {
+  .rem, .rem tbody { display: block; }
+  .rem thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .rem tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 8px; padding: 12px 0; }
+  .rem tr + tr { border-top: 1px solid var(--line); }
+  .rem td { padding: 0; border: 0; }
+  .rem td:nth-child(2) { grid-area: 1 / 1 / 2 / -1; font-size: 16px; font-weight: 600; }
+  .rem td:first-child::before { content: "預定 "; }
 }
 
 /* 照護中修改醫囑：收在現行醫囑下面，有待核可的新版時預設展開 */

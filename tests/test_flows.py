@@ -66,6 +66,12 @@ class GuardrailTest(unittest.TestCase):
                      "吃下藥又吐了一次", "今天有吃到藥", "吃到一點藥"]:
             self.assertFalse(guardrail.is_emergency(text), text)
 
+    def test_emergency_spacing_keeps_ordinary_reports_and_punctuation(self):
+        for text in ("牠吃到 藥", "剛吃了\n半碗飯", "精神正常，呼吸。困難的是餵飯"):
+            self.assertFalse(guardrail.is_emergency(text), text)
+        for text in ("喘 不 過 氣", "誤\t食", "牠吞\n下東西", "叫　不醒"):
+            self.assertTrue(guardrail.is_emergency(text), text)
+
     def test_is_emergency_poisons(self):
         """R1 第 2 輪-3：毒物。"""
         for text in ["牠舔到老鼠藥", "老鼠藥", "地上有殺蟲劑", "吃了除草劑", "噴過農藥的草",
@@ -245,6 +251,42 @@ class GuardrailTest(unittest.TestCase):
         for text in ["請勿自行調整劑量", "請不要自行加量", "請勿擅自換藥", "請多給麻糬喝水", "可以多給一點時間適應"]:
             with self.subTest(text=text):
                 self.assertEqual(guardrail.med_change(text), [])
+
+    def test_only_discouraging_self_changes_is_exempt(self):
+        for text in ("請自行停藥", "可以自行減半", "請自行調整劑量", "請不要自行判斷 先停藥",
+                     "請不要自行換藥，改成 每天一次", "請先停 藥", "每天 改為一次",
+                     "勿自行換藥 先停藥", "不能自行換藥 再改用另一種藥", "不要自行增加用藥 請停藥"):
+            with self.subTest(text=text):
+                self.assertTrue(guardrail.med_change(text))
+        for text in ("請勿 自行 調整劑量", "不要擅自換藥", "不可以自行停藥", "避免自行加量", "請別自行減半"):
+            with self.subTest(text=text):
+                self.assertEqual(guardrail.med_change(text), [])
+
+    def test_discouragement_does_not_swallow_the_following_instruction(self):
+        for action in ("增加餵食", "多給零食", "換飼料"):
+            for gap in (" ", "　", "", "，"):
+                text = f"請不要自行{action}{gap}先停藥"
+                with self.subTest(text=text):
+                    self.assertTrue(guardrail.med_change(text))
+        for text in ("請換成改良藥", "請改用改良藥", "請不要自行換飼料加量用藥",
+                     "請不要自行換飼料 藥量請調高", "請不要自行增加餵食 給藥次數變兩次"):
+            self.assertTrue(guardrail.med_change(text), text)
+
+    def test_discouragement_and_routine_reports_are_not_dose_changes(self):
+        for text in ("請不要自行增加劑量", "請勿自行減少劑量", "請勿自行增減藥量", "請勿自行改變劑量",
+                     "請勿自行調整餵藥次數", "請不要自行調整吃藥的次數", "請勿自行調整藥物劑量",
+                     "請勿自行提高劑量", "請不要自行改劑量", "請勿自行提早停藥", "請不要自行增加用藥量",
+                     "請按時給藥 量體溫後回報", "按時給藥　量體重"):
+            with self.subTest(text=text):
+                self.assertEqual(guardrail.med_change(text), [])
+
+    def test_spacing_keeps_adjacent_instructions_and_reports_distinct(self):
+        for text in ("請不要自行加倍 藥量請調高", "請不要自行減半 給藥次數變兩次"):
+            with self.subTest(text=text):
+                self.assertTrue(guardrail.med_change(text))
+        for text in ("請勿自行調整示範藥A的劑量", "請記錄嘔吐次數 改天再來"):
+            with self.subTest(text=text):
+                self.assertEqual(guardrail.med_change(text, ["示範藥A"]), [])
 
     def test_med_change_with_the_case_medicine_names(self):
         """動詞和「藥」中間夾著藥名也要抓到：比對前先把醫囑裡的藥名換成「藥」。"""
@@ -1139,6 +1181,55 @@ class OrderTest(FlowTest):
 
 
 class ApproveTest(FlowTest):
+    def test_failed_reminder_insert_rolls_back_approval_and_can_be_retried(self):
+        self.set_status("submitted")
+        plan = flows.save_order(self.conn, 1, {"meds": ORDER["meds"]})
+        self.conn.execute("CREATE TEMP TRIGGER fail_schedule BEFORE INSERT ON reminders"
+                          " WHEN (SELECT COUNT(*) FROM reminders) = 1"
+                          " BEGIN SELECT RAISE(ABORT, 'schedule failed'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "schedule failed"):
+            flows.approve_draft(self.conn, plan, self.body(plan), now=NOW)
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(self.case()["status"], "ordered")
+        self.assertEqual(self.drafts("plan")[0]["status"], "pending")
+        self.assertEqual(self.messages("vet"), [])
+        self.assertEqual(self.reminders(), [])
+        self.conn.execute("DROP TRIGGER fail_schedule")
+        flows.approve_draft(self.conn, plan, self.body(plan), now=NOW)
+        self.assertEqual(len(self.messages("vet")), 1)
+        self.assertEqual(len(self.reminders()), 10)
+
+    def test_first_order_approved_during_handoff_cannot_make_a_stop_instruction_valid(self):
+        self.set_status("submitted")
+        flows.owner_message(self.conn, 1, "有收到這則訊息嗎？")
+        handoff = self.drafts("handoff")[0]["id"]
+        other = db.connect(self.dir / "test.db")
+        self.addCleanup(other.close)
+        begin = flows._begin
+
+        def approve_first_order(conn):
+            if conn is self.conn:
+                plan = flows.save_order(other, 1, {"meds": [{"name": "Test A", "times_per_day": 1, "days": 2}]})
+                flows.approve_draft(other, plan, self.body(plan), now=NOW)
+            begin(conn)
+
+        with mock.patch.object(flows, "_begin", approve_first_order), self.assertRaisesRegex(ValueError, "改藥"):
+            flows.approve_draft(self.conn, handoff, "請先停掉 Test A")
+        self.assertFalse(self.conn.in_transaction)
+        self.assertEqual(len(self.messages("vet")), 1)
+        self.assertEqual(len(self.reminders()), 2)
+        self.assertEqual(self.drafts("handoff", "pending")[0]["id"], handoff)
+
+    def test_reminder_slots_start_after_approval_acquires_the_write_lock(self):
+        self.set_status("submitted")
+        plan = flows.save_order(self.conn, 1, {"meds": ORDER["meds"]})
+        before, after = NOW.replace(hour=7, minute=59, second=59), NOW.replace(hour=8)
+        with mock.patch.object(db, "now", lambda: after if self.conn.in_transaction else before):
+            flows.approve_draft(self.conn, plan, self.body(plan))
+        self.assertEqual(self.drafts("plan")[0]["sent_at"], db.iso(after))
+        self.assertEqual(self.messages("vet")[0]["created_at"], db.iso(after))
+        self.assertEqual(self.reminders()[0]["due_at"], db.iso(after.replace(hour=20)))
+
     def test_handoff_cannot_present_the_first_unapproved_order_as_current(self):
         self.set_status("submitted")
         self.use(steps=STEPS)
@@ -1311,6 +1402,20 @@ class InCareTest(FlowTest):
 
 
 class ReminderTest(FlowTest):
+    def test_failed_delivery_does_not_leave_a_sent_marker_or_lock(self):
+        self.make_in_care()
+        self.conn.execute("CREATE TEMP TRIGGER fail_delivery BEFORE INSERT ON messages"
+                          " BEGIN SELECT RAISE(ABORT, 'delivery failed'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "delivery failed"):
+            flows.tick(self.conn, now=NOW.replace(hour=20))
+        self.assertFalse(self.conn.in_transaction)
+        self.assertIsNone(self.reminders()[0]["sent_at"])
+        self.assertEqual(self.messages("ai"), [])
+        self.conn.execute("DROP TRIGGER fail_delivery")
+        self.assertEqual(flows.tick(self.conn, now=NOW.replace(hour=20)), 1)
+        self.assertEqual(flows.tick(self.conn, now=NOW.replace(hour=20)), 0)
+        self.assertEqual(len(self.messages("ai")), 1)
+
     def test_overdue_reminders_show_the_original_slot_and_actual_recheck_date(self):
         self.make_in_care()
         late = "2026-10-29T09:00:00+08:00"
@@ -2018,6 +2123,18 @@ class ReplyMedChangeTest(FlowTest):
 
     def state(self):
         return (len(self.messages()), [tuple(r) for r in self.reminders()], self.case()["order_json"])
+
+    def test_self_change_reply_is_flagged_and_cannot_be_approved_until_corrected(self):
+        draft = self.reply_draft("可以自行停掉示範藥A")
+        self.assertTrue(any("改藥" in flag for flag in json.loads(draft["flags"])))
+        before = self.state()
+        for text in (draft["body"], "請自行 停掉 示範藥A", "請改 成 每天一次"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "改藥"):
+                flows.approve_draft(self.conn, draft["id"], text)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.drafts("reply", "pending")[0]["id"], draft["id"])
+        flows.approve_draft(self.conn, draft["id"], "請勿自行停掉示範藥A")
+        self.assertIn("請勿自行停掉示範藥A", self.messages("vet")[-1]["text"])
 
     def test_med_change_must_not_join_separate_lines_of_a_reply(self):
         draft = self.reply_draft()

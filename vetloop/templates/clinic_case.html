@@ -179,7 +179,7 @@
     </div>
     {% if state.reminders %}
     <table class="rem">
-      <thead><tr><th>預定時間</th><th>類型</th><th>送出</th><th>飼主回報</th></tr></thead>
+      <thead><tr><th>預定時間</th><th>提醒內容</th><th>送出</th><th>飼主回報</th></tr></thead>
       <tbody>
         {% for r in state.reminders %}
         <tr class="{{ 'done' if r.sent_at }}">

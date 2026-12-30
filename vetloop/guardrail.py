@@ -48,25 +48,39 @@ _RULES = (
 # ponytail: 這是 regex 經驗法則，不是語意判斷。上限：擋不到沒出現這些字眼的改藥說法（例如「晚上那一次不用吃」）；
 # 也會誤擋少數正常句子（例如「劑量」「藥量」單獨出現、「幫傷口換藥」，寧可請獸醫換個寫法）。
 # 要真的杜絕，只能把追蹤回覆限定成固定模板。
-_CLAUSE = r"[^，。,.；;！!？?\n]"  # 同一句之內
-_STOP = r"[暫先]?停(?:止|用|掉)?(?:給|吃|餵|服|使用|用)?藥"
+_CLAUSE = r"[^，。,.；;！!？?\r\n]"  # 同一句之內
+_SPACE = r"[^\S\r\n]*"  # 限行內，勸阻不能跨到下一句
+_STOP = rf"[暫先]?停(?:{_SPACE}[止用掉])?(?:{_SPACE}(?:給|吃|餵|服|使用|用))?{_SPACE}藥"
 _MED_CHANGE = re.compile("|".join([
     _STOP,
     r"(?:不用|不必|不需要?|不要|先別|勿|(?<![特分])別)再?(?:給|吃|餵|服用?)藥",
     r"(?:給藥|餵藥|用藥|吃藥|服藥)的?次數|次數(?:改|調整|增加|減少)",  # 單獨的「次數」太常見（嘔吐次數），不算
-    r"改(?:成|為|到)?(?:每天|每日|每次|每餐|一天|一日|早晚)", r"(?:每天|每日|一天|一日)改",
+    rf"改(?:{_SPACE}[成為到])?{_SPACE}(?:每天|每日|每次|每餐|一天|一日|早晚)", rf"(?:每天|每日|一天|一日){_SPACE}改",
     "加量|減量|加倍|減半|劑量|藥量",
-    rf"[多少]給{_CLAUSE}{{0,4}}(?:藥|顆|錠|粒|包|cc|ml|mg|毫升)",  # 「多給麻糬喝水」不算
-    rf"(?:增加|減少){_CLAUSE}{{0,4}}[次藥]",
-    rf"換{_CLAUSE}{{0,6}}藥", rf"改(?:給|用|吃|服|餵){_CLAUSE}{{0,6}}藥",
+    rf"[多少]給{_CLAUSE}{{0,4}}?(?:藥|顆|錠|粒|包|cc|ml|mg|毫升)",  # 「多給麻糬喝水」不算
+    rf"(?:增加|減少){_CLAUSE}{{0,4}}?[次藥]",
+    rf"換{_CLAUSE}{{0,6}}?藥", rf"改(?:給|用|吃|服|餵){_CLAUSE}{{0,6}}?藥",
     r"改(?:成|為|給|用)?\s*" + _DOSE.pattern,  # 「改給半顆」沒提到藥字也算
 ]), re.I)
-# 「請不要自行停藥」「請勿自行調整劑量」是在勸阻，不算
-_SELF = re.compile(rf"(?:自行|擅自){_CLAUSE}{{0,4}}?(?:{_MED_CHANGE.pattern})", re.I)
+# 只豁免明確的勸阻；「可以自行停藥」和「請勿自行判斷 先停藥」仍須攔下。
+_ADJUST = (r"(?:調整|修改|更改|變更|改變|增加|減少|增減|提高|降低|調高|調降|改)"
+           rf"(?:{_SPACE}(?:藥物|[用給服餵吃]?藥)的?)?{_SPACE}(?:劑量|藥量|次數|量)")
+_SELF = re.compile(r"(?:不要|不可以?|不能|不得|不應該?|不建議|勿|禁止|避免|(?<![特分])別)再?"
+                   rf"{_SPACE}(?:自行|擅自){_SPACE}(?:提早|提前)?(?:{_ADJUST}|({_MED_CHANGE.pattern}))", re.I)
+
+
+def _skip_warning(match):
+    # 「勿自行換飼料 先停藥」的換…藥會吃到第二個指令，仍須檢查後半句。
+    change = match[1]
+    if change and change.startswith(("換", "改", "增加", "減少", "多給", "少給")):
+        nested = _MED_CHANGE.search(match.string, match.start(1) + 1)
+        if nested and nested.start() < match.end():
+            return "\0" + match.string[nested.start():match.end()]
+    return "\0"
 
 
 def is_emergency(text: str) -> bool:
-    return bool(_EMERGENCY.search(text or ""))
+    return bool(_EMERGENCY.search("".join((text or "").split())))
 
 
 def check_ai_text(text: str, allowed=()) -> list[str]:
@@ -94,12 +108,11 @@ def med_change(text: str, med_names=()) -> list[str]:
     names = {_norm(n) for n in med_names if n and n.strip()}
     text = unicodedata.normalize("NFKC", text or "")
     for name in sorted(names, key=lambda n: (-len(n), n)):
-        # 僅比對藥名時容許空白，保留其他分句間隔，避免上一句的「自行」影響下一句。
-        pattern = r"[^\S\r\n]*".join(map(re.escape, name))
+        pattern = _SPACE.join(map(re.escape, name))
         text = re.sub(pattern, "藥", text, flags=re.I)
-    if names:
-        text = re.sub(r"(?<=[停掉止用給餵吃服換成])[^\S\r\n]+藥", "藥", text)
-    text = _SELF.sub("\0", text)
+    # 只合併指令與藥名間的空格，不能把「給藥 量體溫」拼成「藥量」。
+    text = re.sub(r"(?<=[停掉止用給餵吃服換成])[^\S\r\n]+(?=藥)", "", text)
+    text = _SELF.sub(_skip_warning, text)
     hits = []
     for m in _MED_CHANGE.finditer(text):
         if m.group(0) not in hits:
